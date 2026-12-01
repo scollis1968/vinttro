@@ -2,6 +2,7 @@
 const express = require('express');
 const router = express.Router();
 const controller = require('../controllers/communicatorController');
+const unknownCallerController = require('../controllers/unknownCallerController');
 
 // WebRTC Token Generator
 router.get('/token', controller.getToken);
@@ -33,6 +34,7 @@ router.post('/accept-probe', controller.handleAcceptProbe);
 router.post('/accept-webrtc', controller.acceptCallWebRTC);
 router.post('/clients/sync-suitecrm', controller.syncSuiteCRMClients);
 router.post('/update-call-contact', controller.updateCallContact);
+router.post('/crm-unknown-caller', unknownCallerController.handleUnknownCaller);
 
 router.get('/events', controller.getEvents);
 router.get('/events/:module/:id', controller.getEventDetails);

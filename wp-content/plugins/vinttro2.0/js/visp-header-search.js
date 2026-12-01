@@ -2,6 +2,8 @@
 (function () {
   class VispHeaderSearch {
     constructor(options = {}) {
+      const ids = options.ids || {};
+      this.ids = ids;
       this.explicitApiBaseUrl = options.apiBaseUrl || null;
       this.minChars = options.minChars || 3;
       this.debounceMs = options.debounceMs || 150;
@@ -15,11 +17,11 @@
       this.debounceTimer = null;
       this.abortController = null;
 
-      this.root = document.getElementById('visp-header-search');
-      this.input = document.getElementById('visp-search-input');
-      this.popover = document.getElementById('visp-search-popover');
-      this.clearBtn = document.getElementById('visp-search-clear');
-      this.spinner = document.getElementById('visp-search-spinner');
+      this.root = document.getElementById(ids.root || 'visp-header-search');
+      this.input = document.getElementById(ids.input || 'visp-search-input');
+      this.popover = document.getElementById(ids.popover || 'visp-search-popover');
+      this.clearBtn = document.getElementById(ids.clearBtn || 'visp-search-clear');
+      this.spinner = document.getElementById(ids.spinner || 'visp-search-spinner');
       this.callBar = document.getElementById('vinttro-header-call-bar');
 
       if (this.root && this.input && this.popover) {
@@ -359,6 +361,7 @@
       }
     });
   }
+  
 
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', initVispHeaderSearch);

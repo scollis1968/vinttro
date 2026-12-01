@@ -1,6 +1,6 @@
 // vinttro-api/controllers/clientController.js
 const { searchClients } = require('../services/clientSearchService');
-const { getClientSummary } = require('../services/clientCacheService');
+const clientCacheService = require('../services/clientCacheService');
 
 exports.search = async (req, res) => {
     try {
@@ -25,7 +25,7 @@ exports.search = async (req, res) => {
 
 exports.getSummary = async (req, res) => {
     try {
-        const summary = await getClientSummary(req.params.clientId);
+        const summary = await clientCacheService.getClientSummary(req.params.clientId);
         if (!summary) {
             return res.status(404).json({ error: 'Client summary not found' });
         }
@@ -33,5 +33,39 @@ exports.getSummary = async (req, res) => {
     } catch (err) {
         console.error('[Client Summary Error]:', err);
         return res.status(500).json({ error: 'Failed to load client summary' });
+    }
+};
+
+exports.syncSuiteCRM = async (req, res) => {
+    try {
+        const clientId = (req.body && req.body.clientId) || req.query.clientId || null;
+
+        if (clientId) {
+            // Prefer a dedicated single-client sync if implemented on clientCacheService;
+            // otherwise pass clientId into syncClientsFromSuiteCRM.
+            const result = typeof clientCacheService.syncClientFromSuiteCRM === 'function'
+                ? await clientCacheService.syncClientFromSuiteCRM(clientId)
+                : await clientCacheService.syncClientsFromSuiteCRM({ clientId });
+
+            return res.status(200).json({
+                success: true,
+                scope: 'single',
+                clientId,
+                ...result
+            });
+        }
+
+        const result = await clientCacheService.syncClientsFromSuiteCRM();
+        return res.status(200).json({
+            success: true,
+            scope: 'full',
+            ...result
+        });
+    } catch (error) {
+        console.error('[SuiteCRM Client Sync Controller Error]:', error);
+        return res.status(500).json({
+            error: 'Failed to sync clients from SuiteCRM',
+            details: error.message
+        });
     }
 };

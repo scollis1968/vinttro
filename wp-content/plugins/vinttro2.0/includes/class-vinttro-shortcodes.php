@@ -25,6 +25,20 @@ class Vinttro_Shortcodes {
         return $tag;
     }
 
+    private function resolve_api_base(): ?string {
+        if (defined('VINTTRO_API_BASE') && VINTTRO_API_BASE) {
+            return untrailingslashit(esc_url_raw(VINTTRO_API_BASE));
+        }
+
+        if (defined('VINTTRO_NODE_URL') && VINTTRO_NODE_URL) {
+            $node = untrailingslashit(esc_url_raw(VINTTRO_NODE_URL));
+            return preg_replace('#/api$#', '', $node) . '/api';
+        }
+
+        error_log('[Vinttro_Shortcodes] Missing VINTTRO_API_BASE / VINTTRO_NODE_URL in wp-config.php.');
+        return null;
+    }
+
     public function register_assets() {
         $js_path  = VINTTRO_PATH . 'build/dashboard.js';
         $css_path = VINTTRO_PATH . 'build/dashboard.css';
@@ -44,19 +58,22 @@ class Vinttro_Shortcodes {
             file_exists($css_path) ? filemtime($css_path) : '2.0.0'
         );
 
-        $default_api = (defined('WP_ENVIRONMENT_TYPE') && wp_get_environment_type() === 'development')
-            ? 'http://localhost:3005/api'
-            : 'https://api.vinttro.co.uk/api';
+        $api_base = $this->resolve_api_base();
 
-        $api_base = defined('VINTTRO_API_BASE') ? VINTTRO_API_BASE : $default_api;
-
-        // Shared global config (keep vinttroDashboardConfig alias if legacy scripts read it)
+        // Merge into window.vinttroConfig so properties from other CTI hooks are preserved
         $config = [
-            'apiBase' => untrailingslashit(esc_url_raw($api_base)),
+            'apiBase' => $api_base,
             'nonce'   => wp_create_nonce('wp_rest'),
         ];
 
-        wp_localize_script(self::SCRIPT_HANDLE, 'vinttroConfig', $config);
+        $json_config = wp_json_encode($config);
+        if ($json_config) {
+            $inline = sprintf(
+                'window.vinttroConfig = Object.assign({}, window.vinttroConfig, %s); window.vinttroDashboardConfig = Object.assign({}, window.vinttroDashboardConfig, window.vinttroConfig);',
+                $json_config
+            );
+            wp_add_inline_script(self::SCRIPT_HANDLE, $inline, 'before');
+        }
     }
 
     private function enqueue_app_assets() {

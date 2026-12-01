@@ -15,14 +15,17 @@ add_action( 'template_redirect', function() {
         exit;
     }
 } );
+
 function vinttro_render_agent_phone() {
     $current_user = wp_get_current_user();
     $agent_email  = ! empty( $current_user->user_email ) ? sanitize_email( $current_user->user_email ) : 'agent_dev_1';
-    
-    $default_node = ( defined('WP_ENVIRONMENT_TYPE') && wp_get_environment_type() === 'development' )
-        ? 'http://localhost:3005'
-        : 'https://services.uat.vinttro.co.uk';
-    $node_url = defined('VINTTRO_NODE_URL') ? VINTTRO_NODE_URL : $default_node;
+
+    $node_url = null;
+    if ( defined( 'VINTTRO_NODE_URL' ) && VINTTRO_NODE_URL ) {
+        $node_url = untrailingslashit( esc_url_raw( VINTTRO_NODE_URL ) );
+    } else {
+        error_log( '[visp-agent-phone] Missing VINTTRO_NODE_URL constant in wp-config.php.' );
+    }
     ?>
     <!DOCTYPE html>
     <html lang="en">
@@ -131,17 +134,28 @@ function vinttro_render_agent_phone() {
             <p class="text-xs text-slate-400 m-0">Audio engine active. You can minimize this window.</p>
         </div>
 
-<!-- Audio Engine Script -->
+        <!-- Audio Engine Script -->
         <script>
             const urlParams = new URLSearchParams(window.location.search);
             const AGENT_ID = urlParams.get('agent') || '<?php echo esc_js( strtolower( trim( $agent_email ) ) ); ?>';
-            const NODE_URL = urlParams.get('node') || '<?php echo esc_js( untrailingslashit( esc_url_raw( $node_url ) ) ); ?>';
-            
+            const phpNodeUrl = '<?php echo $node_url ? esc_js( $node_url ) : ''; ?>';
+            const rawNodeUrl = (urlParams.get('node') || phpNodeUrl || '').trim();
+            const NODE_URL = rawNodeUrl ? rawNodeUrl.replace(/\/api\/?$/, '').replace(/\/+$/, '') : null;
+
+            function requireNodeUrl() {
+                if (!NODE_URL) {
+                    const msg = '[Softphone] Missing VINTTRO_NODE_URL in wp-config.php (or ?node= parameter); refusing to guess an environment URL.';
+                    console.error(msg);
+                    throw new Error(msg);
+                }
+                return NODE_URL;
+            }
+
             let twilioDevice = null;
             let activeCall = null;
             let socket = null;
             let callTimer = null;
-            
+
             // Single Source of Truth for Call State
             let currentCallState = 'IDLE'; // 'IDLE' | 'RINGING' | 'ACTIVE'
             let currentCallData = null;
@@ -339,13 +353,13 @@ function vinttro_render_agent_phone() {
                             }
                         });
                     }
-                } 
+                }
                 else if (action === 'HANGUP_CALL') {
                     if (twilioDevice) twilioDevice.disconnectAll();
                     activeCall = null;
                     resetCallState();
                     ctiBus.postMessage({ action: 'SYNC_CALL_ENDED' });
-                } 
+                }
                 else if (action === 'REJECT_CALL') {
                     resetCallState();
                     ctiBus.postMessage({ action: 'SYNC_CALL_DISMISSED' });
@@ -373,24 +387,29 @@ function vinttro_render_agent_phone() {
                             null;
 
                         if ((activeCallId || AGENT_ID) && payload.clientId) {
-                            fetch(`${NODE_URL}/api/communicator/update-call-contact`, {
-                                method: 'POST',
-                                headers: { 'Content-Type': 'application/json' },
-                                body: JSON.stringify({
-                                    callId: activeCallId,
-                                    agentId: AGENT_ID,
-                                    contactId: payload.contactId || null,
-                                    clientId: payload.clientId,
-                                    contactName: payload.clientName || '',
-                                    accountName: payload.accountName || '',
-                                    selectedAt: new Date().toISOString()
-                                })
-                            }).catch(err => console.warn('[CTI Bus] Failed to sync contact selection:', err));
+                            try {
+                                const baseUrl = requireNodeUrl();
+                                fetch(`${baseUrl}/api/communicator/update-call-contact`, {
+                                    method: 'POST',
+                                    headers: { 'Content-Type': 'application/json' },
+                                    body: JSON.stringify({
+                                        callId: activeCallId,
+                                        agentId: AGENT_ID,
+                                        contactId: payload.contactId || null,
+                                        clientId: payload.clientId,
+                                        contactName: payload.clientName || '',
+                                        accountName: payload.accountName || '',
+                                        selectedAt: new Date().toISOString()
+                                    })
+                                }).catch(err => console.warn('[CTI Bus] Failed to sync contact selection:', err));
+                            } catch (err) {
+                                // Error already logged by requireNodeUrl()
+                            }
                         }
                     }
                     ctiBus.postMessage({ action: 'SYNC_CONTACT_SELECTION', payload: payload });
                 }
-           };
+            };
 
             function resetCallState() {
                 currentCallState = 'IDLE';
@@ -401,42 +420,53 @@ function vinttro_render_agent_phone() {
             }
 
             // 2. Socket.io Connection
-            socket = io(NODE_URL, { transports: ['websocket', 'polling'] });
-
-            socket.on('connect', () => {
-                updateStatus('node', 'online', 'Connected');
-                socket.emit('join_room', AGENT_ID);
-            });
-
-            socket.on('disconnect', () => {
-                updateStatus('node', 'offline', 'Disconnected');
-            });
-
-            socket.on('incoming_call', (payload) => {
-                console.log('[Socket] Incoming call received', payload);
-                currentCallState = 'RINGING';
-                currentCallData = payload;
-
-                updateCallUI('RINGING', payload.client_name || payload.from || 'Unknown Caller');
-                ctiBus.postMessage({ action: 'INCOMING_CALL_RINGING', payload: payload });
-            });
-
-            socket.on('call_updated', (data) => {
-                if (['completed', 'canceled', 'failed'].includes(data.status)) {
-                    activeCall = null;
-                    resetCallState();
-                    ctiBus.postMessage({ action: 'SYNC_CALL_ENDED', payload: data });
+            function initSocket() {
+                let baseUrl;
+                try {
+                    baseUrl = requireNodeUrl();
+                } catch (err) {
+                    updateStatus('node', 'offline', 'Config Missing');
+                    return;
                 }
-            });
+
+                socket = io(baseUrl, { transports: ['websocket', 'polling'] });
+
+                socket.on('connect', () => {
+                    updateStatus('node', 'online', 'Connected');
+                    socket.emit('join_room', AGENT_ID);
+                });
+
+                socket.on('disconnect', () => {
+                    updateStatus('node', 'offline', 'Disconnected');
+                });
+
+                socket.on('incoming_call', (payload) => {
+                    console.log('[Socket] Incoming call received', payload);
+                    currentCallState = 'RINGING';
+                    currentCallData = payload;
+
+                    updateCallUI('RINGING', payload.client_name || payload.from || 'Unknown Caller');
+                    ctiBus.postMessage({ action: 'INCOMING_CALL_RINGING', payload: payload });
+                });
+
+                socket.on('call_updated', (data) => {
+                    if (['completed', 'canceled', 'failed'].includes(data.status)) {
+                        activeCall = null;
+                        resetCallState();
+                        ctiBus.postMessage({ action: 'SYNC_CALL_ENDED', payload: data });
+                    }
+                });
+            }
 
             // 3. Twilio WebRTC
             async function initTwilio() {
                 try {
-                    const res = await fetch(`${NODE_URL}/api/communicator/token?identity=${encodeURIComponent(AGENT_ID)}`);
+                    const baseUrl = requireNodeUrl();
+                    const res = await fetch(`${baseUrl}/api/communicator/token?identity=${encodeURIComponent(AGENT_ID)}`);
                     if (!res.ok) throw new Error('Token fetch failed');
-                    
+
                     const data = await res.json();
-                    
+
                     twilioDevice = new Twilio.Device(data.token, {
                         logLevel: 1,
                         codecPreferences: ['opus', 'pcmu']
@@ -476,9 +506,14 @@ function vinttro_render_agent_phone() {
                     });
 
                 } catch (err) {
-                    updateStatus('rtc', 'offline', 'Auth Failed');
+                    const isMissingConfig = err && err.message && err.message.includes('Missing VINTTRO_NODE_URL');
+                    updateStatus('rtc', 'offline', isMissingConfig ? 'Config Missing' : 'Auth Failed');
                     console.error(err);
-                    ctiBus.postMessage({ action: 'PHONE_STATUS', status: 'offline', text: 'Auth Failed' });
+                    ctiBus.postMessage({
+                        action: 'PHONE_STATUS',
+                        status: 'offline',
+                        text: isMissingConfig ? 'Config Missing' : 'Auth Failed'
+                    });
                 }
             }
 
@@ -532,6 +567,7 @@ function vinttro_render_agent_phone() {
                 ctiBus.postMessage({ action: 'PHONE_STATUS', status: 'offline', text: 'Phone Off' });
             });
 
+            initSocket();
             initTwilio();
         </script>
     </body>

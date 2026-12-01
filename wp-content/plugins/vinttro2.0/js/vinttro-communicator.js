@@ -4,10 +4,20 @@
     $(document).ready(function() {
         console.log("👉 VINTTRO UNIFIED COMMUNICATOR ENGINE ACTIVE (SYNCHRONIZED CTI MODE)");
 
-        const NODE_URL = (typeof vinttroConfig !== 'undefined' && vinttroConfig.nodeApiUrl) 
-            ? vinttroConfig.nodeApiUrl 
-            : 'http://localhost:3005';
+        const cfg = (typeof window !== 'undefined' && window.vinttroConfig) ? window.vinttroConfig : {};
+        const rawNodeUrl = cfg.nodeApiUrl || cfg.apiBase || '';
+        const NODE_URL = rawNodeUrl
+            ? String(rawNodeUrl).replace(/\/api\/?$/, '').replace(/\/+$/, '')
+            : null;
 
+        function requireNodeUrl() {
+            if (!NODE_URL) {
+                const msg = '[VINTTRO] Missing vinttroConfig.nodeApiUrl / apiBase; check VINTTRO_NODE_URL in wp-config.php.';
+                console.error(msg);
+                throw new Error(msg);
+            }
+            return NODE_URL;
+        }
         const AGENT_ID = (typeof vinttroConfig !== 'undefined' && vinttroConfig.agentId) 
             ? vinttroConfig.agentId 
             : 'agent_dev_1';
@@ -73,11 +83,13 @@
                 });
                 startCallTimer(payload.callStartTime);
                 $('#vinttro-incoming-call-card').slideUp(200);
+                launchUnknownCallerDrawer(activeCallPayload); // <-- ADD HERE                
             }
             else if (action === 'SYNC_CALL_ENDED' || action === 'SYNC_CALL_DISMISSED') {
                 stopRingtoneAudio();
                 setCallBarState('idle');
                 $('#vinttro-incoming-call-card').slideUp(200);
+                if (window.VispUnknownCallerBar) window.VispUnknownCallerBar.onCallEnded(); // <-- ADD HERE
             }
             else if (action === 'MUTE_STATE_CHANGED') {
                 applyMuteUI(muted);
@@ -407,7 +419,7 @@
 
             // 1. Claim Call in Backend
             try {
-                await fetch(`${NODE_URL}/api/communicator/accept-webrtc`, {
+                await fetch(`${requireNodeUrl()}/api/communicator/accept-webrtc`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
@@ -440,6 +452,7 @@
 
             startCallTimer(Date.now());
             $('#vinttro-incoming-call-card').slideUp(200);
+            launchUnknownCallerDrawer(activeCallPayload); // <-- ADD HERE (~line 433)
         });
 
         // DISMISS / REJECT CALL
@@ -454,6 +467,7 @@
         $(document).on('click', '#vinttro-hdr-end, #vinttro-rtc-disconnect', function() {
             ctiBus.postMessage({ action: 'HANGUP_CALL' });
             setCallBarState('idle');
+            if (window.VispUnknownCallerBar) window.VispUnknownCallerBar.onCallEnded(); // <-- ADD HERE
         });
 
         // MUTE / UNMUTE MICROPHONE
@@ -498,6 +512,24 @@
                     window.vinttroOsc = null;
                 }
             } catch (e) {}
+        }
+
+        function launchUnknownCallerDrawer(payload) {
+            if (!payload || typeof window.VispUnknownCallerBar === 'undefined') return;
+
+            const hasClient = Boolean(
+                payload.selected_client_id ||
+                payload.client_id ||
+                (payload.client_matches && payload.client_matches.length > 0)
+            );
+
+            if (hasClient) return;
+
+            window.VispUnknownCallerBar.onCallAnswered({
+                cli: payload.fromNumber || payload.from || payload.callerId || '',
+                callId: payload.call_id || payload.callSid || `vinttro-${Date.now()}`,
+                isKnownCrmMatch: false
+            });
         }
     });
 })(jQuery);

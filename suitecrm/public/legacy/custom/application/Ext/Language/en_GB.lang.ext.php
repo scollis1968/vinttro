@@ -1,5 +1,5 @@
-<?php
-// WARNING: The contents of this file are auto-generated
+<?php 
+ //WARNING: The contents of this file are auto-generated
 
 
 // created: 2026-06-01 14:45:43
@@ -2232,3 +2232,4 @@ $app_list_strings['commission_status_list']['disqualified'] = 'Disqualified';
 $app_list_strings['commission_status_list']['payable'] = 'Payable';
 $app_list_strings['commission_status_list']['clawback'] = 'Clawback';
 
+?>

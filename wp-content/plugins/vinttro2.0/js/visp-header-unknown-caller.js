@@ -3,15 +3,33 @@
  * Mounts directly beneath the VISP header bar without blocking call controls.
  */
 window.VispUnknownCallerBar = (() => {
-  const NODE_BASE = (typeof vinttroConfig !== 'undefined' && (vinttroConfig.nodeApiUrl || vinttroConfig.apiBase))
-    ? String(vinttroConfig.nodeApiUrl || vinttroConfig.apiBase).replace(/\/api\/?$/, '').replace(/\/+$/, '')
-    : 'http://localhost:3005';
+  const cfg = (typeof window !== 'undefined' && window.vinttroConfig) ? window.vinttroConfig : {};
+  const rawNodeUrl = cfg.nodeApiUrl || cfg.apiBase || '';
+  const NODE_BASE = rawNodeUrl
+    ? String(rawNodeUrl).replace(/\/api\/?$/, '').replace(/\/+$/, '')
+    : null;
+
+  const SUITECRM_BASE = cfg.suiteCrmUrl
+    ? String(cfg.suiteCrmUrl).replace(/\/+$/, '')
+    : (typeof window !== 'undefined' && window.location ? window.location.origin : '');
+
+  function requireNodeBase() {
+    if (!NODE_BASE) {
+      const msg = '[VispUnknownCallerBar] Missing vinttroConfig.nodeApiUrl or apiBase; refusing to guess an environment URL.';
+      console.error(msg);
+      throw new Error(msg);
+    }
+    return NODE_BASE;
+  }
+
+  function buildApiUrl(path) {
+    const cleanPath = path.startsWith('/') ? path : `/${path}`;
+    return `${requireNodeBase()}${cleanPath}`;
+  }
 
   const CONFIG = {
     headerHeightPx: 56,
-    searchEndpoint: `${NODE_BASE}/api/clients/search`,
-    submitEndpoint: `${NODE_BASE}/api/communicator/crm-unknown-caller`,
-    suiteCrmBaseUrl: 'http://localhost:8084'
+    suiteCrmBaseUrl: SUITECRM_BASE
   };
 
   const state = {
@@ -30,7 +48,8 @@ window.VispUnknownCallerBar = (() => {
     selectedRecord: null,
     notes: '',
     showDismissMenu: false,
-    submitting: false
+    submitting: false,
+    configError: null
   };
 
   let debounceTimer = null;
@@ -296,6 +315,11 @@ window.VispUnknownCallerBar = (() => {
     }
 
     const body = document.getElementById('vuc-body');
+    if (state.configError) {
+      body.innerHTML = `<div class="vuc-guard"><strong>Configuration Error:</strong> ${esc(state.configError)}</div>`;
+      return;
+    }
+
     if (state.view === 'SEARCH') renderSearch(body);
     else if (state.view === 'SCENARIO_2') renderScenario2(body);
     else if (state.view === 'SCENARIO_1') renderScenario1(body);
@@ -391,7 +415,7 @@ window.VispUnknownCallerBar = (() => {
         renderSearchResultsList(listEl);
 
         try {
-          const url = `${CONFIG.searchEndpoint}?q=${encodeURIComponent(trimmed)}&limit=5`;
+          const url = `${buildApiUrl('/api/clients/search')}?q=${encodeURIComponent(trimmed)}&limit=5`;
           const res = await fetch(url, { signal: controller.signal });
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const json = await res.json();
@@ -698,7 +722,8 @@ window.VispUnknownCallerBar = (() => {
     state.submitting = true;
     render();
     try {
-      const res = await fetch(CONFIG.submitEndpoint, {
+      const submitUrl = buildApiUrl('/api/communicator/crm-unknown-caller');
+      const res = await fetch(submitUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
@@ -710,8 +735,10 @@ window.VispUnknownCallerBar = (() => {
         state.isMinimized = true;
         render();
       }
-    } catch {
-      alert('Failed to sync with SuiteCRM via VISP. Please try again.');
+    } catch (err) {
+      alert(err && err.message && err.message.includes('Missing vinttroConfig')
+        ? err.message
+        : 'Failed to sync with SuiteCRM via VISP. Please try again.');
     } finally {
       state.submitting = false;
       if (state.isOpen) render();
@@ -720,17 +747,22 @@ window.VispUnknownCallerBar = (() => {
 
   async function dismissCall(outcome) {
     if (outcome === 'dismissed_spam') {
-      fetch(CONFIG.submitEndpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          scenario: 'scenario_4_spam',
-          raw_cli_e164: state.rawCli,
-          formatted_cli: state.displayCli,
-          telephony_call_id: state.callId,
-          duration_seconds: elapsedSeconds()
-        })
-      }).catch(() => {});
+      try {
+        const submitUrl = buildApiUrl('/api/communicator/crm-unknown-caller');
+        fetch(submitUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            scenario: 'scenario_4_spam',
+            raw_cli_e164: state.rawCli,
+            formatted_cli: state.displayCli,
+            telephony_call_id: state.callId,
+            duration_seconds: elapsedSeconds()
+          })
+        }).catch(() => {});
+      } catch (err) {
+        // Error already logged by requireNodeBase()
+      }
     }
     close();
   }
@@ -762,7 +794,8 @@ window.VispUnknownCallerBar = (() => {
         selectedRecord: null,
         notes: '',
         showDismissMenu: false,
-        submitting: false
+        submitting: false,
+        configError: NODE_BASE ? null : 'Missing vinttroConfig.nodeApiUrl or apiBase.'
       });
 
       state.timerId = setInterval(() => {

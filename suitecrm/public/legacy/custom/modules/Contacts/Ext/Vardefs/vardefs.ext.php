@@ -70,9 +70,27 @@ $dictionary['Contact']['fields']['jjwg_maps_address_c']['inline_edit']=1;
 
  
 
+ // created: 2026-11-24 03:28:27
+$dictionary['Contact']['fields']['acturis_ref_c']['inline_edit']='1';
+$dictionary['Contact']['fields']['acturis_ref_c']['labelValue']='acturis ref';
+
+ 
+
+ // created: 2026-11-24 05:39:30
+$dictionary['Contact']['fields']['product_c']['inline_edit']='1';
+$dictionary['Contact']['fields']['product_c']['labelValue']='product';
+
+ 
+
  // created: 2026-05-28 22:27:23
 $dictionary['Contact']['fields']['is_driver_c']['inline_edit']='1';
 $dictionary['Contact']['fields']['is_driver_c']['labelValue']='is driver';
+
+ 
+
+ // created: 2026-11-24 03:36:23
+$dictionary['Contact']['fields']['known_client_verified_c']['inline_edit']='1';
+$dictionary['Contact']['fields']['known_client_verified_c']['labelValue']='known client verified';
 
  
 
@@ -85,6 +103,12 @@ $dictionary['Contact']['fields']['photo']['unified_search']=true;
 $dictionary['Contact']['fields']['photo']['border']='1';
 $dictionary['Contact']['fields']['photo']['width']='160';
 $dictionary['Contact']['fields']['photo']['height']='160';
+
+ 
+
+ // created: 2026-11-24 03:33:46
+$dictionary['Contact']['fields']['sync_status_c']['inline_edit']='1';
+$dictionary['Contact']['fields']['sync_status_c']['labelValue']='sync status';
 
  
 

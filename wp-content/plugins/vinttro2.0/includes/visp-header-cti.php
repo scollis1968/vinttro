@@ -166,21 +166,19 @@ add_action( 'wp_enqueue_scripts', function() {
     }
 
     // 1. CTI Bar & Search Styles
-    add_action( 'wp_enqueue_scripts', function() {
-        wp_enqueue_style(
-            'visp-header-cti',
-            plugins_url( '../css/visp-header-cti.css', __FILE__ ),
-            array( 'wp-block-library' ),
-            '1.0.0'
-        );
+    wp_enqueue_style(
+        'visp-header-cti',
+        plugins_url( '../css/visp-header-cti.css', __FILE__ ),
+        array( 'wp-block-library' ),
+        '1.0.0'
+    );
 
-        wp_enqueue_style(
-            'visp-header-search',
-            plugins_url( '../css/visp-header-search.css', __FILE__ ),
-            array( 'visp-header-cti' ),
-            time()
-        );
-    }, 999 );
+    wp_enqueue_style(
+        'visp-header-search',
+        plugins_url( '../css/visp-header-search.css', __FILE__ ),
+        array( 'visp-header-cti' ),
+        time()
+    );
 
     // 2. Socket.io Client
     wp_enqueue_script(
@@ -197,7 +195,7 @@ add_action( 'wp_enqueue_scripts', function() {
         'after'
     );
 
-    // 3. Communicator Controller Script
+    // 3. Communicator Controller Scripts
     wp_enqueue_script(
         'visp-header-unknown-caller',
         plugins_url( '../js/visp-header-unknown-caller.js', __FILE__ ),
@@ -217,25 +215,26 @@ add_action( 'wp_enqueue_scripts', function() {
     $current_user = wp_get_current_user();
     $agent_email  = ! empty( $current_user->user_email ) ? sanitize_email( $current_user->user_email ) : 'agent_dev_1';
 
-    $default_node = ( defined('WP_ENVIRONMENT_TYPE') && wp_get_environment_type() === 'development' )
-        ? 'http://localhost:3005'
-        : 'https://services.uat.vinttro.co.uk';
-
-    $node_url = defined('VINTTRO_NODE_URL') ? VINTTRO_NODE_URL : $default_node;
+    $node_url = null;
+    if ( defined( 'VINTTRO_NODE_URL' ) && VINTTRO_NODE_URL ) {
+        $node_url = untrailingslashit( esc_url_raw( VINTTRO_NODE_URL ) );
+    } else {
+        error_log( '[visp-header-cti] Missing VINTTRO_NODE_URL constant in wp-config.php.' );
+    }
 
     $cti_config = wp_json_encode( array(
-        'nodeApiUrl'    => untrailingslashit( esc_url_raw( $node_url ) ),
-        'apiBase'       => untrailingslashit( esc_url_raw( $node_url ) ) . '/api',
+        'nodeApiUrl'    => $node_url,
+        'apiBase'       => $node_url ? $node_url . '/api' : null,
         'agentId'       => strtolower( trim( $agent_email ) ),
         'agentPhoneUrl' => home_url( '/visp/agent-phone' ),
         'nonce'         => wp_create_nonce( 'wp_rest' ),
     ) );
 
-    wp_add_inline_script(
-        'vinttro-communicator',
-        "window.vinttroConfig = Object.assign({}, window.vinttroConfig, {$cti_config});",
-        'before'
-    );
+    if ( $cti_config ) {
+        $config_script = "window.vinttroConfig = Object.assign({}, window.vinttroConfig, {$cti_config});";
+        wp_add_inline_script( 'visp-header-unknown-caller', $config_script, 'before' );
+        wp_add_inline_script( 'vinttro-communicator', $config_script, 'before' );
+    }
 
     // 5. Header Client Search Script (runs after vinttroConfig is localized)
     wp_enqueue_script(

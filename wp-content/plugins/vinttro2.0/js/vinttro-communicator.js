@@ -4,10 +4,20 @@
     $(document).ready(function() {
         console.log("👉 VINTTRO UNIFIED COMMUNICATOR ENGINE ACTIVE (SYNCHRONIZED CTI MODE)");
 
-        const NODE_URL = (typeof vinttroConfig !== 'undefined' && vinttroConfig.nodeApiUrl) 
-            ? vinttroConfig.nodeApiUrl 
-            : 'http://localhost:3005';
+        const cfg = (typeof window !== 'undefined' && window.vinttroConfig) ? window.vinttroConfig : {};
+        const rawNodeUrl = cfg.nodeApiUrl || cfg.apiBase || '';
+        const NODE_URL = rawNodeUrl
+            ? String(rawNodeUrl).replace(/\/api\/?$/, '').replace(/\/+$/, '')
+            : null;
 
+        function requireNodeUrl() {
+            if (!NODE_URL) {
+                const msg = '[VINTTRO] Missing vinttroConfig.nodeApiUrl / apiBase; check VINTTRO_NODE_URL in wp-config.php.';
+                console.error(msg);
+                throw new Error(msg);
+            }
+            return NODE_URL;
+        }
         const AGENT_ID = (typeof vinttroConfig !== 'undefined' && vinttroConfig.agentId) 
             ? vinttroConfig.agentId 
             : 'agent_dev_1';
@@ -409,7 +419,7 @@
 
             // 1. Claim Call in Backend
             try {
-                await fetch(`${NODE_URL}/api/communicator/accept-webrtc`, {
+                await fetch(`${requireNodeUrl()}/api/communicator/accept-webrtc`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({

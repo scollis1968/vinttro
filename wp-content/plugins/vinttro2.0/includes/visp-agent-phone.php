@@ -3,7 +3,7 @@ if ( ! defined( 'ABSPATH' ) ) exit;
 
 // Intercept /visp/agent-phone route and render the standalone audio engine
 add_action( 'template_redirect', function() {
-    $request_path = trim( parse_url($_SERVER['REQUEST_URI'] ?? '', PHP_URL_PATH ), '/' );
+    $request_path = trim( parse_url( $_SERVER['REQUEST_URI'] ?? '', PHP_URL_PATH ), '/' );
     if ( $request_path === 'visp/agent-phone' ) {
         if ( ! is_user_logged_in() ) {
             wp_die( 'Access denied. Please log in to Vinttro.', 'Unauthorized', array( 'response' => 403 ) );
@@ -17,7 +17,8 @@ add_action( 'template_redirect', function() {
 } );
 
 function vinttro_render_agent_phone() {
-    $current_user = wp_get_current_user();$agent_email  = ! empty( $current_user->user_email ) ? sanitize_email( $current_user->user_email ) : 'agent_dev_1';
+    $current_user = wp_get_current_user();
+    $agent_email  = ! empty( $current_user->user_email ) ? sanitize_email( $current_user->user_email ) : 'agent_dev_1';
 
     $node_url = null;
     if ( defined( 'VINTTRO_NODE_URL' ) && VINTTRO_NODE_URL ) {
@@ -133,7 +134,7 @@ function vinttro_render_agent_phone() {
             <p class="text-xs text-slate-400 m-0">Audio engine active. You can minimize this window.</p>
         </div>
 
-<!-- Audio Engine Script -->
+        <!-- Audio Engine Script -->
         <script>
             const urlParams = new URLSearchParams(window.location.search);
             const AGENT_ID = urlParams.get('agent') || '<?php echo esc_js( strtolower( trim( $agent_email ) ) ); ?>';
@@ -149,12 +150,12 @@ function vinttro_render_agent_phone() {
                 }
                 return NODE_URL;
             }
-            
+
             let twilioDevice = null;
             let activeCall = null;
             let socket = null;
             let callTimer = null;
-            
+
             // Single Source of Truth for Call State
             let currentCallState = 'IDLE'; // 'IDLE' | 'RINGING' | 'ACTIVE'
             let currentCallData = null;
@@ -352,13 +353,13 @@ function vinttro_render_agent_phone() {
                             }
                         });
                     }
-                } 
+                }
                 else if (action === 'HANGUP_CALL') {
                     if (twilioDevice) twilioDevice.disconnectAll();
                     activeCall = null;
                     resetCallState();
                     ctiBus.postMessage({ action: 'SYNC_CALL_ENDED' });
-                } 
+                }
                 else if (action === 'REJECT_CALL') {
                     resetCallState();
                     ctiBus.postMessage({ action: 'SYNC_CALL_DISMISSED' });
@@ -408,7 +409,7 @@ function vinttro_render_agent_phone() {
                     }
                     ctiBus.postMessage({ action: 'SYNC_CONTACT_SELECTION', payload: payload });
                 }
-           };
+            };
 
             function resetCallState() {
                 currentCallState = 'IDLE';
@@ -463,9 +464,9 @@ function vinttro_render_agent_phone() {
                     const baseUrl = requireNodeUrl();
                     const res = await fetch(`${baseUrl}/api/communicator/token?identity=${encodeURIComponent(AGENT_ID)}`);
                     if (!res.ok) throw new Error('Token fetch failed');
-                    
+
                     const data = await res.json();
-                    
+
                     twilioDevice = new Twilio.Device(data.token, {
                         logLevel: 1,
                         codecPreferences: ['opus', 'pcmu']
@@ -552,4 +553,24 @@ function vinttro_render_agent_phone() {
                 callTimer = setInterval(() => {
                     const elapsed = Math.floor((Date.now() - callStartTime) / 1000);
                     const mins = String(Math.floor(elapsed / 60)).padStart(2, '0');
-                    const secs
+                    const secs = String(elapsed % 60).padStart(2, '0');
+                    document.getElementById('call-timer').innerText = `${mins}:${secs}`;
+                }, 1000);
+            }
+
+            function stopTimer() {
+                if (callTimer) clearInterval(callTimer);
+                callTimer = null;
+            }
+
+            window.addEventListener('beforeunload', () => {
+                ctiBus.postMessage({ action: 'PHONE_STATUS', status: 'offline', text: 'Phone Off' });
+            });
+
+            initSocket();
+            initTwilio();
+        </script>
+    </body>
+    </html>
+    <?php
+}

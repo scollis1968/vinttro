@@ -3,13 +3,13 @@
  * Mounts directly beneath the VISP header bar without blocking call controls.
  */
 window.VispUnknownCallerBar = (() => {
-  const NODE_BASE = (typeof vinttroConfig !== 'undefined' && vinttroConfig.nodeApiUrl)
-    ? vinttroConfig.nodeApiUrl.replace(/\/+$/, '')
+  const NODE_BASE = (typeof vinttroConfig !== 'undefined' && (vinttroConfig.nodeApiUrl || vinttroConfig.apiBase))
+    ? String(vinttroConfig.nodeApiUrl || vinttroConfig.apiBase).replace(/\/api\/?$/, '').replace(/\/+$/, '')
     : 'http://localhost:3005';
 
   const CONFIG = {
     headerHeightPx: 56,
-    searchEndpoint: `${NODE_BASE}/api/communicator/crm-caller-search`,
+    searchEndpoint: `${NODE_BASE}/api/clients/search`,
     submitEndpoint: `${NODE_BASE}/api/communicator/crm-unknown-caller`,
     suiteCrmBaseUrl: 'http://localhost:8084'
   };
@@ -34,6 +34,7 @@ window.VispUnknownCallerBar = (() => {
   };
 
   let debounceTimer = null;
+  let searchAbortController = null;
 
   // --- Formatting & Validation Helpers ---
   const esc = (v) =>
@@ -42,6 +43,16 @@ window.VispUnknownCallerBar = (() => {
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;');
+
+  function formatClientTitle(hit) {
+    const baseName = hit.account_name || hit.contact_name || 'Unnamed Client';
+    const hasPrivateTag = /\(private\)/i.test(baseName);
+    const label = hit.is_private && !hasPrivateTag ? `${baseName} (Private)` : baseName;
+    if (hit.contact_name && hit.contact_name.toLowerCase() !== baseName.toLowerCase()) {
+      return `${label} · via ${hit.contact_name}`;
+    }
+    return label;
+  }
 
   function toE164(cli) {
     const digits = String(cli || '').replace(/[^\d+]/g, '');
@@ -154,12 +165,14 @@ window.VispUnknownCallerBar = (() => {
         margin-bottom: 7px; cursor: pointer; transition: 0.15s ease;
       }
       .vuc-card:hover { border-color: #2563eb; background: #eff6ff; }
-      .vuc-card-top { display: flex; justify-content: space-between; font-weight: 600; }
+      .vuc-card-top { display: flex; justify-content: space-between; font-weight: 600; gap: 8px; }
       .vuc-card-sub { font-size: 11.5px; color: #64748b; margin-top: 2px; }
       .vuc-tag {
         font-size: 10px; font-weight: 700; text-transform: uppercase;
         background: #e2e8f0; color: #334155; padding: 2px 6px; border-radius: 4px;
+        white-space: nowrap;
       }
+      .vuc-tag--opp { background: #dbeafe; color: #1d4ed8; }
       .vuc-btn {
         width: 100%; padding: 8px 12px; border-radius: 6px; font-weight: 600;
         font-size: 13px; cursor: pointer; border: 1px solid transparent;
@@ -289,36 +302,67 @@ window.VispUnknownCallerBar = (() => {
     else if (state.view === 'SCENARIO_3') renderScenario3(body);
   }
 
-  // --- View A: Search-First ---
-  function renderSearch(body) {
-    const listHtml = state.searching
-      ? `<p style="color:#64748b; font-size:12px;">Searching SuiteCRM...</p>`
-      : state.results.length
-        ? state.results.map((r, i) => `
-            <div class="vuc-card" data-i="${i}">
-              <div class="vuc-card-top">
-                <span>${esc(r.name)}</span>
-                <span class="vuc-tag">${esc(r.module)}</span>
-              </div>
-              <div class="vuc-card-sub">${esc(r.account_name || 'Individual')} &bull; ${esc(r.postcode || 'No postcode')}</div>
-              <div class="vuc-card-sub">Existing: ${esc(r.phone_mobile || r.phone_work || r.phone_other || 'None')}</div>
-            </div>
-          `).join('')
-        : state.query.trim().length >= 2
-          ? `<p style="color:#64748b; font-size:12px;">No matching Contacts or Leads in SuiteCRM.</p>`
-          : `<p style="color:#64748b; font-size:12px;">Search by caller name, business, or postcode.</p>`;
+  // --- View A: Search-First via /api/clients/search ---
+  function renderSearchResultsList(listEl) {
+    if (!listEl) return;
 
+    if (state.searching) {
+      listEl.innerHTML = `<p style="color:#64748b; font-size:12px;">Searching clients...</p>`;
+      return;
+    }
+
+    if (state.query.trim().length < 3) {
+      listEl.innerHTML = `<p style="color:#64748b; font-size:12px;">Type 3+ characters to search by client, postcode, or reg.</p>`;
+      return;
+    }
+
+    if (!state.results.length) {
+      listEl.innerHTML = `<p style="color:#64748b; font-size:12px;">No matching clients, postcodes, or reg numbers found.</p>`;
+      return;
+    }
+
+    listEl.innerHTML = state.results.map((hit, i) => {
+      const oppLabel = hit.match?.opportunity_label;
+      const tagText = hit.match?.field === 'opp' ? 'Opp / Reg' : hit.match?.field === 'postcode' ? 'Postcode' : 'Client';
+      const tagClass = hit.match?.field === 'opp' ? 'vuc-tag vuc-tag--opp' : 'vuc-tag';
+
+      return `
+        <div class="vuc-card" data-i="${i}">
+          <div class="vuc-card-top">
+            <span>${esc(formatClientTitle(hit))}</span>
+            <span class="${tagClass}">${esc(tagText)}</span>
+          </div>
+          ${oppLabel ? `<div class="vuc-card-sub" style="color:#1d4ed8; font-weight:500;">Opp: ${esc(oppLabel)}</div>` : ''}
+          <div class="vuc-card-sub">${esc(hit.primary_address || 'No address')}</div>
+          <div class="vuc-card-sub">Phone: ${esc(hit.phone || 'None')}</div>
+        </div>
+      `;
+    }).join('');
+
+    listEl.querySelectorAll('.vuc-card').forEach((card) => {
+      card.onclick = () => {
+        state.selectedRecord = state.results[Number(card.dataset.i)];
+        state.view = 'SCENARIO_2';
+        render();
+      };
+    });
+  }
+
+  function renderSearch(body) {
     body.innerHTML = `
       <div class="vuc-field">
-        <label class="vuc-label">Search SuiteCRM</label>
-        <input type="text" class="vuc-input" id="vuc-search-box" placeholder="Name, company, email, or postcode..." value="${esc(state.query)}" />
+        <label class="vuc-label">Search Clients, Postcodes &amp; Regs</label>
+        <input type="text" class="vuc-input" id="vuc-search-box" placeholder="Name, postcode, or reg (3+ chars)..." value="${esc(state.query)}" autocomplete="off" />
       </div>
-      <div>${listHtml}</div>
+      <div id="vuc-search-results"></div>
       <div style="border-top:1px solid #e2e8f0; margin-top:12px; padding-top:10px;">
         <button type="button" class="vuc-btn vuc-btn-alt" id="vuc-btn-s1">+ New Contact / Lead</button>
         <button type="button" class="vuc-btn vuc-btn-alt" id="vuc-btn-s3">+ Known Acturis Client (Not in CRM)</button>
       </div>
     `;
+
+    const listEl = document.getElementById('vuc-search-results');
+    renderSearchResultsList(listEl);
 
     const input = document.getElementById('vuc-search-box');
     input.focus();
@@ -327,59 +371,73 @@ window.VispUnknownCallerBar = (() => {
     input.oninput = (e) => {
       state.query = e.target.value;
       clearTimeout(debounceTimer);
-      if (state.query.trim().length < 2) {
+      if (searchAbortController) {
+        searchAbortController.abort();
+        searchAbortController = null;
+      }
+
+      const trimmed = state.query.trim();
+      if (trimmed.length < 3) {
         state.results = [];
-        render();
+        state.searching = false;
+        renderSearchResultsList(listEl);
         return;
       }
+
       debounceTimer = setTimeout(async () => {
+        const controller = new AbortController();
+        searchAbortController = controller;
         state.searching = true;
-        render();
+        renderSearchResultsList(listEl);
+
         try {
-          const res = await fetch(`${CONFIG.searchEndpoint}?q=${encodeURIComponent(state.query.trim())}`);
+          const url = `${CONFIG.searchEndpoint}?q=${encodeURIComponent(trimmed)}&limit=5`;
+          const res = await fetch(url, { signal: controller.signal });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const json = await res.json();
-          state.results = (json.records || []).slice(0, 5);
-        } catch {
+          state.results = (json.results || []).slice(0, 5);
+        } catch (err) {
+          if (err.name === 'AbortError') return;
           state.results = [];
         } finally {
-          state.searching = false;
-          render();
+          if (!controller.signal.aborted) {
+            state.searching = false;
+            renderSearchResultsList(listEl);
+          }
         }
-      }, 250);
+      }, 200);
     };
-
-    body.querySelectorAll('.vuc-card').forEach((card) => {
-      card.onclick = () => {
-        state.selectedRecord = state.results[Number(card.dataset.i)];
-        state.view = 'SCENARIO_2';
-        render();
-      };
-    });
 
     document.getElementById('vuc-btn-s1').onclick = () => { state.view = 'SCENARIO_1'; render(); };
     document.getElementById('vuc-btn-s3').onclick = () => { state.view = 'SCENARIO_3'; render(); };
   }
 
-  // --- View B: Scenario 2 (Existing Client, New Number) ---
+  // --- View B: Scenario 2 (Existing Client Found via Search, Link & Add Number) ---
   function renderScenario2(body) {
-    const rec = state.selectedRecord;
+    const hit = state.selectedRecord;
+    const clientId = hit.client_id || hit.id;
+    const matchedOppId = hit.match?.opportunity_id || null;
+    const matchedOppLabel = hit.match?.opportunity_label || '';
+
     let slot = inferPhoneSlot(state.rawCli);
     let collisionChoice = 'other';
-    let subject = '';
+    let subject = matchedOppLabel ? `Inbound call - ${matchedOppLabel}` : '';
 
     function paint() {
-      const occupiedVal = rec[slot];
+      const existingPhone = hit.phone || '';
+      const occupiedVal = slot === 'phone_work' ? existingPhone : '';
       const baseCrm = CONFIG.suiteCrmBaseUrl.replace(/\/+$/, '');
-      const crmUrl = `${baseCrm}/index.php?module=${encodeURIComponent(rec.module)}&action=DetailView&record=${encodeURIComponent(rec.id)}`;
+      const crmUrl = `${baseCrm}/index.php?module=Accounts&action=DetailView&record=${encodeURIComponent(clientId)}`;
 
       body.innerHTML = `
         <button type="button" class="vuc-back" id="vuc-back">&larr; Back to Search</button>
         <div class="vuc-card" style="cursor:default; background:#f8fafc;">
           <div class="vuc-card-top">
-            <span>${esc(rec.name)}</span>
+            <span>${esc(formatClientTitle(hit))}</span>
             <a href="${crmUrl}" target="_blank" rel="noopener" style="font-size:11px; color:#2563eb;">Open in CRM &nearr;</a>
           </div>
-          <div class="vuc-card-sub">${esc(rec.account_name || '')} &bull; ${esc(rec.postcode || '')}</div>
+          <div class="vuc-card-sub">${esc(hit.primary_address || 'No address')}</div>
+          ${matchedOppLabel ? `<div class="vuc-card-sub" style="color:#1d4ed8; font-weight:500;">Matched Opp: ${esc(matchedOppLabel)}</div>` : ''}
         </div>
 
         <div class="vuc-field">
@@ -393,7 +451,7 @@ window.VispUnknownCallerBar = (() => {
 
         ${occupiedVal ? `
           <div class="vuc-guard">
-            <strong>Existing number found (${esc(occupiedVal)}):</strong>
+            <strong>Existing client phone on file (${esc(occupiedVal)}):</strong>
             <label style="display:block; margin-top:5px;">
               <input type="radio" name="s2-col" value="other" ${collisionChoice === 'other' ? 'checked' : ''} /> Save to <em>Other Phone</em> instead
             </label>
@@ -409,7 +467,7 @@ window.VispUnknownCallerBar = (() => {
         </div>
 
         <button type="button" class="vuc-btn vuc-btn-primary" id="s2-save" ${state.submitting ? 'disabled' : ''}>
-          ${state.submitting ? 'Saving...' : 'Add Number & Link Call'}
+          ${state.submitting ? 'Linking...' : 'Add Number & Link Call'}
         </button>
       `;
 
@@ -420,11 +478,15 @@ window.VispUnknownCallerBar = (() => {
         r.onchange = (e) => { collisionChoice = e.target.value; };
       });
 
-      document.getElementById('s2-save').onclick = () =>
-        submitToVisp({
+      document.getElementById('s2-save').onclick = async () => {
+        const linkedPayload = {
           scenario: 'scenario_2',
-          target_module: rec.module,
-          target_id: rec.id,
+          target_module: 'Accounts',
+          target_id: clientId,
+          target_client_id: clientId,
+          target_opportunity_id: matchedOppId,
+          account_name: hit.account_name || '',
+          contact_name: hit.contact_name || '',
           phone_slot: occupiedVal && collisionChoice === 'other' ? 'phone_other' : slot,
           formatted_cli: state.displayCli,
           raw_cli_e164: state.rawCli,
@@ -432,7 +494,20 @@ window.VispUnknownCallerBar = (() => {
           notes: state.notes,
           duration_seconds: elapsedSeconds(),
           telephony_call_id: state.callId
-        }, 'Number added to SuiteCRM');
+        };
+
+        await submitToVisp(linkedPayload, `Linked to ${formatClientTitle(hit)}`);
+
+        document.dispatchEvent(new CustomEvent('visp:call-linked', {
+          detail: {
+            callId: state.callId,
+            cli: state.rawCli,
+            clientId,
+            opportunityId: matchedOppId,
+            clientName: formatClientTitle(hit)
+          }
+        }));
+      };
     }
 
     paint();
@@ -519,7 +594,7 @@ window.VispUnknownCallerBar = (() => {
           first_name: first.trim(),
           last_name: last.trim(),
           email1: email.trim(),
-          line_of_business_c: lob,
+          product_c: lob,
           account_name: company.trim(),
           phone_slot: slot,
           formatted_cli: state.displayCli,

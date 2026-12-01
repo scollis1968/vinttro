@@ -541,7 +541,7 @@
           first_name: firstName.trim(),
           last_name: lastName.trim(),
           email1: email.trim(),
-          line_of_business_c: lob,
+          product_c: lob,
           account_name: company.trim(),
           phone_slot: phoneSlot,
           formatted_cli: state.formattedCli,

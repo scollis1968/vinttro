@@ -2,9 +2,8 @@ import React, { useState, useEffect, useRef, useMemo } from 'react';
 import './visp-header-search.css';
 
 const GROUPS = [
-  { key: 'name', label: 'Contacts' },
+  { key: 'client', label: 'Clients' },
   { key: 'opp', label: 'Opportunities & Reg' },
-  { key: 'company', label: 'Companies' },
   { key: 'postcode', label: 'Postcodes' }
 ];
 
@@ -34,7 +33,9 @@ function HighlightText({ text, query }) {
 }
 
 export default function VispHeaderSearch({
-  apiBaseUrl = 'http://127.0.0.1:3005',
+  apiBaseUrl = null,
+  instanceId = 'visp-header-search',
+  className = '',
   minChars = 3,
   debounceMs = 150,
   hasActiveCall = false,
@@ -52,6 +53,23 @@ export default function VispHeaderSearch({
   const containerRef = useRef(null);
   const inputRef = useRef(null);
   const abortRef = useRef(null);
+
+  // Resolve API base URL dynamically so changes to window.vinttroConfig are always picked up
+  const resolveApiBaseUrl = () => {
+    if (apiBaseUrl) return apiBaseUrl.replace(/\/+$/, '');
+
+    const cfg = typeof window !== 'undefined' ? window.vinttroConfig || {} : {};
+    if (cfg.nodeApiUrl) return String(cfg.nodeApiUrl).replace(/\/+$/, '');
+    if (cfg.apiBase) return String(cfg.apiBase).replace(/\/api\/?$/, '');
+
+    if (typeof window !== 'undefined') {
+      const host = window.location.hostname;
+      if (host.includes('uat.')) return 'https://services.uat.vinttro.co.uk';
+      if (host.includes('vinttro.co.uk')) return 'https://services.prod.vinttro.co.uk';
+    }
+
+    return 'http://127.0.0.1:3005';
+  };
 
   // Build grouped sections + a flat list for keyboard arrow navigation
   const { groupedSections, flatItems } = useMemo(() => {
@@ -101,7 +119,8 @@ export default function VispHeaderSearch({
       setErrorMsg('');
 
       try {
-        const url = `${apiBaseUrl}/api/clients/search?q=${encodeURIComponent(trimmed)}&limit=15`;
+        const baseUrl = resolveApiBaseUrl();
+        const url = `${baseUrl}/api/clients/search?q=${encodeURIComponent(trimmed)}&limit=15`;
         const res = await fetch(url, { signal: controller.signal });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
 
@@ -190,9 +209,10 @@ export default function VispHeaderSearch({
   };
 
   const trimmedQuery = query.trim();
+  const rootClass = `visp-search ${className}`.trim();
 
   return (
-    <div ref={containerRef} className="visp-search">
+    <div id={instanceId} ref={containerRef} className={rootClass}>
       <div className="visp-search__input-wrap">
         <svg className="visp-search__icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8">
           <circle cx="8.5" cy="8.5" r="5.75" />

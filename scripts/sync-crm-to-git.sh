@@ -81,6 +81,7 @@ else
 fi
 
 # --- 5. SYNC CUSTOM OVERLAYS & MODULE BUILDER BLUEPRINTS ---
+chmod -R u+w "$TARGET_LEGACY/custom" 2>/dev/null || true
 docker exec "$CONTAINER_NAME" tar -C "$CRM_PATH/public/legacy" \
     --exclude="custom/history" \
     --exclude="custom/backup" \
@@ -88,7 +89,7 @@ docker exec "$CONTAINER_NAME" tar -C "$CRM_PATH/public/legacy" \
     --exclude="custom/working" \
     --exclude="*.save" \
     --exclude="custom/modulebuilder/builds" \
-    -cf - custom | tar -C "$TARGET_LEGACY" -xf -
+    -cf - custom | tar -C "$TARGET_LEGACY" --overwrite --no-same-owner --no-same-permissions -xf -
 
 # --- 6. SYNC SUITECRM FRONTEND & EXTENSION ASSETS ---
 echo "🎨 Syncing UI extensions and frontend bundles..."
@@ -113,31 +114,50 @@ fi
 
 # --- 7. EXPORT STUDIO DATABASE FIELDS (fields_meta_data) ---
 echo "🗄️  Exporting Studio custom fields (fields_meta_data) to Git..."
-docker exec -i "$CONTAINER_NAME" php << EOF > "$REPO_ROOT/suitecrm/fields_meta_data.json"
+OUT_FILE="$REPO_ROOT/suitecrm/fields_meta_data.json"
+TMP_EXPORT="$(mktemp)"
+trap 'rm -f "$TMP_EXPORT"' EXIT
+
+set +e
+docker exec -i "$CONTAINER_NAME" php << EOF > "$TMP_EXPORT"
 <?php
 \$_GET = array(); \$_POST = array(); \$_REQUEST = array(); \$_COOKIE = array();
 \$_SERVER = array('PHP_SELF' => 'cron.php', 'SCRIPT_NAME' => 'cron.php', 'argv' => array('cron.php'), 'argc' => 1, 'REQUEST_METHOD' => 'CLI');
 
 define("sugarEntry", true);
-if (file_exists("$CRM_PATH/public/legacy/include/entryPoint.php")) {
-    chdir("$CRM_PATH/public/legacy");
-    require_once("include/entryPoint.php");
-    \$db = DBManagerFactory::getInstance();
-    \$res = \$db->query("SELECT * FROM fields_meta_data WHERE deleted = 0");
-    \$rows = array();
-    while(\$row = \$db->fetchByAssoc(\$res)) {
-        \$rows[] = \$row;
-    }
-    echo json_encode(\$rows, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
+if (!file_exists("$CRM_PATH/public/legacy/include/entryPoint.php")) {
+    fwrite(STDERR, "Missing entryPoint.php at $CRM_PATH/public/legacy/include/entryPoint.php\n");
+    exit(1);
 }
+chdir("$CRM_PATH/public/legacy");
+require_once("include/entryPoint.php");
+\$db = DBManagerFactory::getInstance();
+\$res = \$db->query("SELECT * FROM fields_meta_data WHERE deleted = 0 ORDER BY custom_module, name, id");
+if (!\$res) {
+    fwrite(STDERR, "Query failed: " . \$db->lastError() . "\n");
+    exit(1);
+}
+\$rows = array();
+while(\$row = \$db->fetchByAssoc(\$res)) {
+    \$rows[] = \$row;
+}
+echo json_encode(\$rows, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . PHP_EOL;
 EOF
+EXPORT_RC=$?
+set -e
 
-if [ -s "$REPO_ROOT/suitecrm/fields_meta_data.json" ]; then
-    count=$(grep -c '"id":' "$REPO_ROOT/suitecrm/fields_meta_data.json" || true)
+#if [ "$EXPORT_RC" -eq 0 ] && [ -s "$TMP_EXPORT" ] && php -r '$d = json_decode(file_get_contents($argv[1]), true); exit(is_array($d) ? 0 : 1);' "$TMP_EXPORT"; then
+# Replace the host `php -r` check with a container PHP check (or /usr/bin/php if installed on host):
+if [ "$EXPORT_RC" -eq 0 ] && [ -s "$TMP_EXPORT" ] && docker exec -i "$CONTAINER_NAME" php -r '$d = json_decode(file_get_contents("php://stdin"), true); exit(is_array($d) ? 0 : 1);' < "$TMP_EXPORT"; then
+    mv "$TMP_EXPORT" "$OUT_FILE"
+    count=$(grep -c '"id":' "$OUT_FILE" || true)
     echo "   ✅ Successfully exported $count custom studio field definitions to suitecrm/fields_meta_data.json"
+elif [ "$EXPORT_RC" -eq 0 ] && [ -s "$TMP_EXPORT" ]; then
+    echo "   ⚠️  Export produced invalid JSON; existing $OUT_FILE was preserved."
+    rm -f "$TMP_EXPORT"
 else
-    echo "   ℹ️  No custom fields_meta_data records exported (or table was empty)."
-    rm -f "$REPO_ROOT/suitecrm/fields_meta_data.json"
+    echo "   ⚠️  Export failed or returned empty output; existing $OUT_FILE was preserved."
+    rm -f "$TMP_EXPORT"
 fi
 
 # --- 8. FIX HOST PERMISSIONS ---

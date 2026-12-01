@@ -18,15 +18,13 @@ $mod_strings['LBL_CONTACTS_VISP_FLEET_MEMBERSHIPS_1_FROM_VISP_FLEET_MEMBERSHIPS_
 $mod_strings['LBL_CONTACTS_VISP_DRIVER_1_FROM_VISP_DRIVER_TITLE'] = 'Driver';
 
 
-//THIS FILE IS AUTO GENERATED, DO NOT MODIFY
-$mod_strings['LBL_CONTACTS_VISP_FLEET_MEMBERSHIPS_1_FROM_VISP_FLEET_MEMBERSHIPS_TITLE'] = 'Fleet Members';
-$mod_strings['LBL_CONTACTS_VISP_DRIVER_1_FROM_VISP_DRIVER_TITLE'] = 'Driver';
-$mod_strings['LBL_CONTACTS_VISP_LEAD_1_FROM_VISP_LEAD_TITLE'] = 'Inbound Leads';
-
-
-// created: 2026-05-29 11:32:47
+// created: 2026-11-24 05:39:30
 $mod_strings['LBL_PHOTO'] = 'Photo';
 $mod_strings['LBL_PORTAL_ACTIVE_C'] = 'Portal Active';
 $mod_strings['LBL_IS_DRIVER'] = 'is driver';
 $mod_strings['LBL_PANEL_ADVANCED'] = 'MORE INFORMATION...';
+$mod_strings['LBL_ACTURIS_REF'] = 'acturis ref';
+$mod_strings['LBL_SYNC_STATUS'] = 'sync status';
+$mod_strings['LBL_KNOWN_CLIENT_VERIFIED'] = 'known client verified';
+$mod_strings['LBL_PRODUCT'] = 'product';
 

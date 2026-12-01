@@ -1,11 +1,5 @@
-<?php
-// WARNING: The contents of this file are auto-generated
-
-
-//THIS FILE IS AUTO GENERATED, DO NOT MODIFY
-$mod_strings['LBL_CONTACTS_VISP_FLEET_MEMBERSHIPS_1_FROM_VISP_FLEET_MEMBERSHIPS_TITLE'] = 'Fleet Members';
-$mod_strings['LBL_CONTACTS_VISP_DRIVER_1_FROM_VISP_DRIVER_TITLE'] = 'Driver';
-$mod_strings['LBL_CONTACTS_VISP_LEAD_1_FROM_VISP_LEAD_TITLE'] = 'Inbound Leads';
+<?php 
+ //WARNING: The contents of this file are auto-generated
 
 
 //THIS FILE IS AUTO GENERATED, DO NOT MODIFY
@@ -22,3 +16,4 @@ $mod_strings['LBL_CONTACTS_VISP_DRIVER_1_FROM_VISP_DRIVER_TITLE'] = 'Driver';
 // created: 2026-06-04 09:42:34
 $mod_strings['LBL_PORTAL_ACTIVE_C'] = 'VIsP Portal Active';
 
+?>

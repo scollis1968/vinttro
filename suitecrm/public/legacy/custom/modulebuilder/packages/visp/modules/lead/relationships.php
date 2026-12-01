@@ -38,21 +38,4 @@
  * display the words "Powered by SugarCRM" and "Supercharged by SuiteCRM".
  */
 $relationships = array (
-  'visp_lead_am_projecttemplates' => 
-  array (
-    'rhs_label' => 'Projects - Templates',
-    'lhs_label' => 'VISP Lead',
-    'lhs_subpanel' => 'default',
-    'rhs_subpanel' => 'default',
-    'lhs_module' => 'visp_lead',
-    'rhs_module' => 'AM_ProjectTemplates',
-    'relationship_type' => 'many-to-many',
-    'readonly' => false,
-    'deleted' => false,
-    'relationship_only' => false,
-    'for_activities' => false,
-    'is_custom' => false,
-    'from_studio' => false,
-    'relationship_name' => 'visp_lead_am_projecttemplates',
-  ),
 );

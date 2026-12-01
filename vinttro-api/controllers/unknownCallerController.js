@@ -9,6 +9,63 @@ const {
 const { indexClientInActiveSearch } = require('../services/clientSearchService');
 
 const ALLOWED_PHONE_SLOTS = new Set(['phone_mobile', 'phone_work', 'phone_other']);
+const ALLOWED_ACCOUNT_PHONE_SLOTS = new Set(['phone_office', 'phone_alternate']);
+
+function resolveAccountPhoneSlot(requestedSlot) {
+    if (ALLOWED_ACCOUNT_PHONE_SLOTS.has(requestedSlot)) {
+        return requestedSlot;
+    }
+    // Contacts/Leads use phone_mobile/phone_work/phone_other; Accounts standard fields are phone_office/phone_alternate
+    return 'phone_alternate';
+}
+
+/**
+ * Ensures client_summary:<clientId> exists in Redis and reflects newly created/linked data
+ * so opening the client on a callback works immediately without waiting for a full sync.
+ */
+async function ensureClientSummaryCached({
+    clientId,
+    clientName = '',
+    isPrivate = false,
+    phone = '',
+    email = '',
+    primaryAddress = '',
+    newOpportunity = null
+}) {
+    if (!clientId) return null;
+
+    const existing = await getClientSummary(clientId);
+    const opportunities = Array.isArray(existing?.opportunities)
+        ? [...existing.opportunities]
+        : [];
+
+    if (newOpportunity && newOpportunity.id) {
+        const alreadyListed = opportunities.some((opp) => opp.id === newOpportunity.id);
+        if (!alreadyListed) {
+            opportunities.push(newOpportunity);
+        }
+    }
+
+    const summaryPayload = {
+        ...(existing || {}),
+        client_id: clientId,
+        client_name: existing?.client_name || clientName || 'Client',
+        is_private: typeof existing?.is_private === 'boolean' ? existing.is_private : Boolean(isPrivate),
+        details: {
+            phone: existing?.details?.phone || phone || '',
+            email: existing?.details?.email || email || '',
+            primary_address: existing?.details?.primary_address || primaryAddress || ''
+        },
+        opportunities,
+        retail: existing?.retail || {
+            active_offers_count: 0,
+            offers: []
+        }
+    };
+
+    await saveClientSummary(clientId, summaryPayload);
+    return summaryPayload;
+}
 
 /**
  * Handles Scenario 2: Existing Client / Opportunity matched via search,
@@ -122,22 +179,28 @@ async function handleScenario2(req, res) {
             contact_name: String(contact_name || '').trim() || null
         });
 
-        const existingSummary = await getClientSummary(clientId);
-        if (existingSummary) {
-            const updatedSummary = {
-                ...existingSummary,
-                details: {
-                    ...(existingSummary.details || {}),
-                    phone: existingSummary.details?.phone || normalizedCli
-                }
-            };
-            await saveClientSummary(clientId, updatedSummary);
+        const addressParts = [
+            currentAttr.billing_address_street,
+            currentAttr.billing_address_city,
+            currentAttr.billing_address_postalcode
+        ].filter(Boolean);
+
+        const cachedSummary = await ensureClientSummaryCached({
+            clientId,
+            clientName: resolvedAccountName,
+            isPrivate: String(currentAttr.industry || '').trim().toLowerCase() === 'private',
+            phone: normalizeCli(currentAttr.phone_office) || normalizedCli,
+            email: currentAttr.email1 || '',
+            primaryAddress: addressParts.join(', ')
+        });
+
+        if (cachedSummary) {
             await indexClientInActiveSearch({
                 clientId,
                 contactName: String(contact_name || '').trim(),
                 companyName: resolvedAccountName,
-                postcode: existingSummary.details?.primary_address || '',
-                opportunities: existingSummary.opportunities || []
+                postcode: currentAttr.billing_address_postalcode || '',
+                opportunities: cachedSummary.opportunities || []
             });
         }
 
@@ -159,18 +222,8 @@ async function handleScenario2(req, res) {
 }
 
 /**
- * Handles Scenario 1: Create new Lead or Contact in SuiteCRM and index CLI in Redis.
+ * Handles Scenario 1: Create new Lead or Contact in SuiteCRM and index CLI + summary in Redis.
  */
-const ALLOWED_ACCOUNT_PHONE_SLOTS = new Set(['phone_office', 'phone_alternate']);
-
-function resolveAccountPhoneSlot(requestedSlot) {
-    if (ALLOWED_ACCOUNT_PHONE_SLOTS.has(requestedSlot)) {
-        return requestedSlot;
-    }
-    // Contacts/Leads use phone_mobile/phone_work/phone_other; Accounts standard fields are phone_office/phone_alternate
-    return 'phone_alternate';
-}
-
 async function handleScenario1(req, res) {
     try {
         const {
@@ -244,6 +297,7 @@ async function handleScenario1(req, res) {
         }
 
         const primaryAccountId = commercialAccountId || privateAccountId;
+        const primaryAccountName = companyName || fullName || 'Private Client';
 
         // 4. Create Lead with product_c and link to Contact & Account
         const leadRes = await suitecrm.createRecord('Leads', {
@@ -261,26 +315,40 @@ async function handleScenario1(req, res) {
 
         // 5. Create Opportunity with product_c linked to Account & Contact
         let opportunityId = null;
+        let createdOpportunitySummary = null;
         if (typeof suitecrm.createRecord === 'function') {
             const oppName = selectedProduct
                 ? `${selectedProduct} - ${companyName || fullName}`
                 : `New Inquiry - ${companyName || fullName}`;
 
-            const oppRes = await suitecrm.createRecord('Opportunities', {
+            const oppAttrs = {
                 name: oppName,
                 ...(primaryAccountId ? { account_id: primaryAccountId } : {}),
                 ...(selectedProduct ? { product_c: selectedProduct } : {}),
                 sales_stage: 'Prospecting',
                 ...(trimmedNotes ? { description: trimmedNotes } : {})
-            });
+            };
+
+            const oppRes = await suitecrm.createRecord('Opportunities', oppAttrs);
             opportunityId = oppRes?.id || oppRes?.data?.id || null;
+
+            if (opportunityId) {
+                createdOpportunitySummary = {
+                    id: opportunityId,
+                    type: (selectedProduct || 'business').toLowerCase(),
+                    tab_label: oppName,
+                    tab_tooltip: trimmedNotes || oppName,
+                    status: 'Prospecting',
+                    raw: oppAttrs
+                };
+            }
 
             if (opportunityId && contactId && typeof suitecrm.relateRecords === 'function') {
                 await suitecrm.relateRecords('Opportunities', opportunityId, 'contacts', contactId);
             }
         }
 
-        // 6. Log Call & sync Redis CLI + search index
+        // 6. Log Call & sync Redis CLI + client_summary + search index
         if (typeof suitecrm.createRecord === 'function') {
             const callDescription = [
                 trimmedNotes,
@@ -313,6 +381,18 @@ async function handleScenario1(req, res) {
             });
         }
 
+        if (primaryAccountId) {
+            await ensureClientSummaryCached({
+                clientId: primaryAccountId,
+                clientName: primaryAccountName,
+                isPrivate: !commercialAccountId,
+                phone: normalizedCli || displayPhone,
+                email: trimmedEmail,
+                primaryAddress: '',
+                newOpportunity: createdOpportunitySummary
+            });
+        }
+
         return res.status(200).json({
             success: true,
             scenario: 'scenario_1',
@@ -327,6 +407,7 @@ async function handleScenario1(req, res) {
         return res.status(500).json({ error: err.message || 'Failed to create client inquiry records in SuiteCRM' });
     }
 }
+
 /**
  * Handles Scenario 3: Known Acturis client stub & cleanup task.
  */

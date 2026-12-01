@@ -419,12 +419,78 @@ async function getClientSummary(clientId) {
         return null;
     }
 }
+/**
+ * Targeted single-client sync: Builds and caches client_summary:<clientId>
+ * in Redis from SuiteCRM without running a full dataset sync.
+ */
+async function syncClientFromSuiteCRM(clientId) {
+    if (!clientId) {
+        throw new Error('clientId is required for single-client sync');
+    }
+
+    const accountRes = await suitecrmService.getRecordById('Accounts', clientId);
+    const accountRecord = accountRes?.data;
+    if (!accountRecord) {
+        return { success: false, message: `Account ${clientId} not found in SuiteCRM` };
+    }
+
+    const accAttr = accountRecord.attributes || {};
+    const addressParts = [
+        accAttr.billing_address_street,
+        accAttr.billing_address_city,
+        accAttr.billing_address_postalcode
+    ].filter(Boolean);
+    const isPrivate = String(accAttr.industry || '').trim().toLowerCase() === 'private';
+
+    let opportunities = [];
+    if (typeof suitecrmService.getModuleRecords === 'function') {
+        try {
+            const oppRes = await suitecrmService.getModuleRecords('Opportunities', {
+                'filter[account_id][eq]': clientId,
+                'page[size]': '50'
+            });
+            opportunities = (oppRes?.data || []).map((opp) => {
+                const oppAttr = opp.attributes || opp;
+                return {
+                    id: opp.id,
+                    type: (oppAttr.policy_type_c || oppAttr.opportunity_type || 'business').toLowerCase(),
+                    tab_label: oppAttr.name || 'Policy',
+                    tab_tooltip: oppAttr.description || oppAttr.name || '',
+                    status: oppAttr.sales_stage || 'active',
+                    raw: oppAttr
+                };
+            });
+        } catch (err) {
+            console.warn(`[ClientCache] Could not load opportunities for ${clientId}:`, err.message);
+        }
+    }
+
+    const summaryData = {
+        client_id: clientId,
+        client_name: accAttr.name || 'Unnamed Account',
+        is_private: isPrivate,
+        details: {
+            phone: normalizeCli(accAttr.phone_office) || accAttr.phone_office || '',
+            email: accAttr.email1 || '',
+            primary_address: addressParts.join(', ')
+        },
+        opportunities,
+        retail: {
+            active_offers_count: 0,
+            offers: []
+        }
+    };
+
+    const saved = await saveClientSummary(clientId, summaryData);
+    return { success: true, ...saved };
+}
 
 // Export the new methods alongside existing ones
 module.exports = {
     normalizeCli,
     getClientByCli,
     syncClientsFromSuiteCRM,
+    syncClientFromSuiteCRM,
     saveClientRecord,
     deleteClientRecord,
     saveClientSummary,

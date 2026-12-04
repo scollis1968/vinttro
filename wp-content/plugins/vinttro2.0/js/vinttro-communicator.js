@@ -52,12 +52,14 @@
                     handleIncomingCallEvent(data.callData);
                 } else if (data.callState === 'ACTIVE' && data.callData) {
                     activeCallPayload = data.callData;
-                    setCallBarState('active', { 
+                    setCallBarState('active', {
                         ...getCallerDisplayPayload(activeCallPayload),
-                        roomId: data.callData.roomId 
+                        roomId: data.callData.roomId,
+                        channel: data.channel || data.callData.answered_via || 'webrtc'
                     });
                     startCallTimer(data.callStartTime);
                     applyMuteUI(data.isMuted);
+                    launchUnknownCallerDrawer(activeCallPayload);
                 } else if (data.callState === 'IDLE') {
                     setCallBarState('idle');
                 }
@@ -74,16 +76,32 @@
                 handleIncomingCallEvent(payload);
             } 
             else if (action === 'SYNC_CALL_ACTIVE') {
-                // Another tab answered the call
+                const channel =
+                    payload?.channel ||
+                    payload?.answeredVia ||
+                    payload?.callData?.answered_via ||
+                    payload?.callData?.channel ||
+                    'webrtc';
+
                 stopRingtoneAudio();
                 activeCallPayload = payload.callData || activeCallPayload;
-                setCallBarState('active', { 
+                setCallBarState('active', {
                     ...getCallerDisplayPayload(activeCallPayload),
-                    roomId: payload.roomId 
+                    roomId: payload.roomId,
+                    channel
                 });
                 startCallTimer(payload.callStartTime);
                 $('#vinttro-incoming-call-card').slideUp(200);
-                launchUnknownCallerDrawer(activeCallPayload); // <-- ADD HERE                
+                launchUnknownCallerDrawer(activeCallPayload);
+
+                window.dispatchEvent(new CustomEvent('vinttro:call-active', {
+                    detail: {
+                        channel,
+                        isMobile: channel === 'pstn',
+                        callData: activeCallPayload,
+                        callStartTime: payload.callStartTime
+                    }
+                }));
             }
             else if (action === 'SYNC_CALL_ENDED' || action === 'SYNC_CALL_DISMISSED') {
                 stopRingtoneAudio();
@@ -303,22 +321,25 @@
                 activeCallPayload = null;
                 window.activeRingingCallId = null;
             } else if (state === 'ringing') {
-                $idle.hide(); 
+                $idle.hide();
                 $active.hide();
-                $ringing.show();
-                
+                $ringing.css('display', '').show();
+
                 const content = data.callerHtml || (data.callerId || 'Unknown Caller');
                 $('#vinttro-hdr-caller-id').html(
                     `<span style="display:inline-flex; align-items:center; gap:6px; flex-wrap:nowrap;">${content}${popBtn}</span>`
                 );
             } else if (state === 'active') {
-                $idle.hide(); 
+                $idle.hide();
                 $ringing.hide();
                 $active.show();
-                
+
+                const mobileTag = data.channel === 'pstn'
+                    ? `<span style="font-size:11px; padding:1px 6px; border-radius:9999px; background:#0284c7; color:#fff; flex-shrink:0;">Mobile</span>`
+                    : '';
                 const content = data.callerHtml || (data.callerId || 'In Call');
                 $('#vinttro-hdr-active-party').html(
-                    `<span style="display:inline-flex; align-items:center; gap:6px; flex-wrap:nowrap;">${content}${popBtn}</span>`
+                    `<span style="display:inline-flex; align-items:center; gap:6px; flex-wrap:nowrap;">${mobileTag}${content}${popBtn}</span>`
                 );
             }
         }
@@ -359,6 +380,9 @@
         }
 
         function handleIncomingCallEvent(payload) {
+            if (!payload) return;
+
+            stopCallTimer();
             activeCallPayload = payload;
             window.activeRingingCallId = payload.call_id || payload.callSid;
 
@@ -378,14 +402,13 @@
 
                 setCallBarState('ringing', { callerId: displayName });
                 $('#incoming-caller-id').text(displayName);
-                $('#incoming-call-subtext').text(`Inbound Call Waiting`);
+                $('#incoming-call-subtext').text('Inbound Call Waiting');
             }
 
-            $('#vinttro-room-id').val(payload.roomId);
+            $('#vinttro-room-id').val(payload.roomId || '');
             $('#vinttro-incoming-call-card').slideDown(200);
             playRingtone();
         }
-
         // ==========================================================
         // 3. CALL CONTROLS (REMOTE TO SOFTPHONE WINDOW)
         // ==========================================================

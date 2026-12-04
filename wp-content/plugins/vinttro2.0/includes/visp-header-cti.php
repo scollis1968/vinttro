@@ -1,6 +1,23 @@
 <?php
 if ( ! defined( 'ABSPATH' ) ) exit;
 
+function visp_get_agent_guid( $user_id = null ) {
+    $user = $user_id ? get_user_by( 'id', $user_id ) : wp_get_current_user();
+    if ( ! $user || empty( $user->ID ) ) {
+        return 'agent_dev_1';
+    }
+
+    $guid = trim( (string) get_user_meta( $user->ID, 'visp_agent_guid', true ) );
+    if ( $guid !== '' ) {
+        return $guid;
+    }
+
+    // Fallback while migrating users to GUIDs
+    return ! empty( $user->user_email )
+        ? strtolower( trim( sanitize_email( $user->user_email ) ) )
+        : 'agent_dev_1';
+}
+
 function visp_is_cti_allowed() {
     if ( is_admin() || ! is_user_logged_in() ) {
         return false;
@@ -29,7 +46,6 @@ function visp_is_cti_allowed() {
 
     return false;
 }
-
 function visp_render_cti_header() {
     if ( ! visp_is_cti_allowed() ) {
         return;
@@ -113,7 +129,14 @@ function visp_render_cti_header() {
             <div id="visp-search-popover" class="visp-search__popover" role="listbox" hidden></div>
             </div>
 
-            <div class="vinttro-presence-pill" id="vinttro-presence-toggle" title="Click to change state or view profile options">
+            <?php
+            $agent_guid = visp_get_agent_guid( $current_user->ID );
+            ?>
+            <div class="vinttro-presence-pill"
+                 id="vinttro-presence-toggle"
+                 data-agent-guid="<?php echo esc_attr( $agent_guid ); ?>"
+                 data-agent-email="<?php echo esc_attr( strtolower( trim( $current_user->user_email ) ) ); ?>"
+                 title="Click to change state or view profile options">
                 <div class="vinttro-avatar-wrap">
                     <img src="<?php echo esc_url( $avatar_url ); ?>" class="vinttro-agent-avatar" alt="Avatar" />
                     <span class="vinttro-status-badge status-available" id="vinttro-presence-badge"></span>
@@ -211,9 +234,18 @@ add_action( 'wp_enqueue_scripts', function() {
         true
     );
 
+    wp_enqueue_script(
+        'visp-presence',
+        plugins_url( '../js/visp-presence.js', __FILE__ ),
+        array(),
+        time(),
+        true
+    );
+
     // 4. Shared CTI & Node API Configuration
     $current_user = wp_get_current_user();
     $agent_email  = ! empty( $current_user->user_email ) ? sanitize_email( $current_user->user_email ) : 'agent_dev_1';
+    $agent_guid   = visp_get_agent_guid( $current_user->ID );
 
     $node_url = null;
     if ( defined( 'VINTTRO_NODE_URL' ) && VINTTRO_NODE_URL ) {
@@ -225,15 +257,19 @@ add_action( 'wp_enqueue_scripts', function() {
     $cti_config = wp_json_encode( array(
         'nodeApiUrl'    => $node_url,
         'apiBase'       => $node_url ? $node_url . '/api' : null,
-        'agentId'       => strtolower( trim( $agent_email ) ),
+        'agentGUID'     => $agent_guid,
+        'agentId'       => $agent_guid, // or keep email if WebRTC identity expects email
+        'agentEmail'    => strtolower( trim( $agent_email ) ),
         'agentPhoneUrl' => home_url( '/visp/agent-phone' ),
         'nonce'         => wp_create_nonce( 'wp_rest' ),
     ) );
-
+    
+    
     if ( $cti_config ) {
         $config_script = "window.vinttroConfig = Object.assign({}, window.vinttroConfig, {$cti_config});";
         wp_add_inline_script( 'visp-header-unknown-caller', $config_script, 'before' );
         wp_add_inline_script( 'vinttro-communicator', $config_script, 'before' );
+        wp_add_inline_script( 'visp-presence', $config_script, 'before' );
     }
 
     // 5. Header Client Search Script (runs after vinttroConfig is localized)

@@ -5,6 +5,7 @@ const suitecrmService = require('../services/suitecrm');
 const communicatorRouting = require('../services/communicatorRouting');
 const clientCacheService = require('../services/clientCacheService');
 const deliveryPlanEngine = require('../services/deliveryPlanEngine');
+const agentStatusService = require('../services/agentStatusService');
 const MapperFactory = require('../mappers/mapperFactory');
 
 const ACCOUNT_SID = process.env.TWILIO_ACCOUNT_SID;
@@ -22,6 +23,30 @@ function getBaseUrl(req) {
     const proto = req.get('x-forwarded-proto') || req.protocol || 'https';
     const host = req.get('host');
     return `${proto}://${host}`;
+}
+
+function collectCallAgentIds(callData = {}) {
+    const candidates = new Set();
+
+    const addIfValid = (val) => {
+        if (!val || typeof val !== 'string') return;
+        const cleaned = val.replace(/^client:/i, '').trim();
+        // Skip generic labels like "PSTN Agent" or "WebRTC Agent" if no email/GUID/id is present
+        if (!cleaned || / agent$/i.test(cleaned)) return;
+        candidates.add(cleaned);
+    };
+
+    addIfValid(callData.answered_by);
+    addIfValid(callData.first_agent);
+    addIfValid(callData.last_agent);
+
+    if (Array.isArray(callData.legs)) {
+        for (const leg of callData.legs) {
+            addIfValid(leg?.agent_id);
+        }
+    }
+
+    return [...candidates];
 }
 
 async function saveCallToSuiteCRM(callData) {
@@ -483,6 +508,20 @@ exports.handleVoiceConnect = async (req, res) => {
                 await redisClient.sAdd('active_calls', callSid);
                 await redisClient.setEx('latest_call_id', 3600, callSid);
                 if (agentId) await redisClient.setEx(`agent:${agentId}:latest_call`, 3600, callSid);
+                
+                if (agentId && callSid) {
+                    try {
+                        await agentStatusService.startCallSession(agentId, {
+                            callGUID: callSid,
+                            channel: 'outbound_pstn',
+                            clientGUID: clientId || null,
+                            opportunityGUID: opportunityId || null
+                        });
+                    } catch (statusErr) {
+                        console.error(`[VoiceConnect Outbound] Status update failed for ${agentId}:`, statusErr.message);
+                    }
+                }
+
                 if (io) io.emit('call_updated', callPayload);
             }
 
@@ -542,6 +581,20 @@ exports.handleVoiceConnect = async (req, res) => {
                 await redisClient.setEx(redisKey, 43200, JSON.stringify(updatedCallData));
                 await redisClient.setEx('latest_call_id', 3600, inboundCallSid);
                 if (agentId) await redisClient.setEx(`agent:${agentId}:latest_call`, 3600, inboundCallSid);
+
+                if (agentId && agentId !== 'Unknown Agent' && inboundCallSid && inboundCallSid !== 'default-room') {
+                    try {
+                        await agentStatusService.startCallSession(agentId, {
+                            callGUID: inboundCallSid,
+                            channel: 'webrtc',
+                            clientGUID: currentCall.client_id || null,
+                            opportunityGUID: currentCall.opportunity_id || null
+                        });
+                    } catch (statusErr) {
+                        console.error(`[VoiceConnect Inbound] Status update failed for ${agentId}:`, statusErr.message);
+                    }
+                }
+
                 if (io) io.emit('call_updated', updatedCallData);
             }
         }
@@ -654,17 +707,12 @@ exports.handleStatusCallback = async (req, res) => {
                 timestamp: new Date().toISOString()
             });
 
-            if (['completed', 'canceled', 'failed', 'no-answer'].includes(callStatus)) {
-                const io = req.app.get('io');
-                if (io) {
-                    io.emit('dismiss_incoming_call', { call_id: targetCallSid, reason: 'terminated' });
-                }
-            }
+            const finalStatus = callData.first_agent ? 'completed' : (callStatus || 'no-answer');
 
             const updatedRecord = {
                 ...callData,
                 call_id: targetCallSid,
-                status: callData.first_agent ? 'completed' : 'no-answer',
+                status: finalStatus,
                 from: from || callData.callerId || callData.from || 'Unknown',
                 duration_seconds: parseInt(duration, 10) || callData.duration_seconds || 0,
                 legs: legs,
@@ -673,6 +721,43 @@ exports.handleStatusCallback = async (req, res) => {
 
             await redisClient.setEx(redisKey, 43200, JSON.stringify(updatedRecord));
             await redisClient.sRem('active_calls', targetCallSid);
+
+            const terminalStatuses = ['completed', 'canceled', 'failed', 'no-answer', 'busy'];
+            if (terminalStatuses.includes(callStatus)) {
+                const io = req.app.get('io');
+                if (io) {
+                    io.emit('dismiss_incoming_call', {
+                        call_id: targetCallSid,
+                        reason: 'terminated'
+                    });
+
+                    io.emit('call_updated', {
+                        ...updatedRecord,
+                        call_id: targetCallSid,
+                        status: finalStatus
+                    });
+
+                    io.emit('call_ended', {
+                        call_id: targetCallSid,
+                        status: finalStatus,
+                        answered_by: updatedRecord.answered_by || updatedRecord.last_agent || updatedRecord.first_agent || null,
+                        answered_via: updatedRecord.answered_via || null
+                    });
+                }
+
+                const agentIds = collectCallAgentIds(updatedRecord);
+                for (const agentIdent of agentIds) {
+                    try {
+                        await agentStatusService.endCallSession(agentIdent, {
+                            callGUID: targetCallSid,
+                            dtEnd: updatedRecord.last_updated
+                        });
+                    } catch (statusErr) {
+                        console.error(`[StatusCallback] Failed to end session for ${agentIdent}:`, statusErr.message);
+                    }
+                }
+            }
+
             await saveCallToSuiteCRM(updatedRecord);
         }
 
@@ -695,18 +780,19 @@ exports.handleAcceptProbe = async (req, res) => {
     const roomId = req.query.roomId;
     const callId = req.query.callId;
     const agentName = req.query.agentName || 'PSTN Agent';
-    const currentProbeSid = req.body.CallSid; // The Twilio CallSid of this specific probe call
+    const agentId = req.query.agentId || agentName;
+    const currentProbeSid = req.body.CallSid;
 
     const twiml = new twilio.twiml.VoiceResponse();
 
     if (digits === '1' && roomId && callId) {
-        // Attempt atomic claim
         const claimResult = await deliveryPlanEngine.claimAndCleanupCall(
-            callId, 
-            agentName, 
-            'pstn', 
-            req.app, 
-            currentProbeSid
+            callId,
+            agentId,
+            'pstn',
+            req.app,
+            currentProbeSid,
+            agentName
         );
 
         if (claimResult.success) {
@@ -732,16 +818,24 @@ exports.handleAcceptProbe = async (req, res) => {
 };
 exports.acceptCallWebRTC = async (req, res) => {
     try {
-        const { callId, agentId } = req.body;
+        const { callId, agentId, agentName } = req.body || {};
+
+        if (!callId) {
+            return res.status(400).json({ error: 'Missing callId' });
+        }
+
+        const resolvedAgent = agentId || 'WebRTC Agent';
 
         const claimResult = await deliveryPlanEngine.claimAndCleanupCall(
             callId,
-            agentId || 'WebRTC Agent',
+            resolvedAgent,
             'webrtc',
-            req.app
+            req.app,
+            null,
+            agentName || resolvedAgent
         );
 
-        return res.json(claimResult);
+        return res.status(200).json(claimResult);
     } catch (error) {
         console.error('[WebRTC Accept Error]:', error);
         return res.status(500).json({ error: 'Failed to process WebRTC call claim' });

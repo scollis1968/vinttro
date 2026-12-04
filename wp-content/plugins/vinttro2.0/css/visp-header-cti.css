@@ -349,3 +349,37 @@ html body #vinttro-client-dashboard > div {
     border-top-left-radius: 0 !important;
     border-top-right-radius: 0 !important;
 }
+/* visp-presence-pill: Presence Pill and Dropdown */
+.vinttro-presence-pill {
+    position: relative;
+    cursor: pointer;
+}
+
+.vinttro-presence-dropdown {
+    display: none;
+    position: absolute;
+    right: 0;
+    top: calc(100% + 6px);
+    z-index: 999;
+}
+
+.vinttro-presence-dropdown.is-open {
+    display: block;
+}
+
+.vinttro-presence-option.is-active {
+    font-weight: 600;
+}
+
+.vinttro-presence-pill.is-updating {
+    opacity: 0.75;
+}
+
+.vinttro-status-badge.status-available,
+.dot.dot-available { background-color: #16a34a; }
+
+.vinttro-status-badge.status-away,
+.dot.dot-away      { background-color: #d97706; }
+
+.vinttro-status-badge.status-dnd,
+.dot.dot-dnd       { background-color: #dc2626; }

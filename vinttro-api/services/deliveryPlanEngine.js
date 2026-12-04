@@ -20,6 +20,7 @@ function getBaseUrl() {
 // vinttro-api/services/deliveryPlanEngine.js
 const twilio = require('twilio');
 const redisClient = require('./redis');
+const agentStatusService = require('./agentStatusService');
 
 const accountSid = process.env.TWILIO_ACCOUNT_SID;
 const apiKeySid = process.env.TWILIO_API_KEY_SID;
@@ -53,6 +54,74 @@ function getTargetType(destination) {
     return 'unknown';
 }
 
+// Helper: Determine target channel type
+function getTargetType(destination) {
+    if (!destination) return null;
+    if (destination.includes('@')) return 'webrtc';
+    if (/^\+?[0-9\s\-]{7,15}$/.test(destination.trim())) return 'pstn';
+    return 'unknown';
+}
+
+// Helper: Filter queue members using agent status in Redis
+async function getEligibleQueueMembers(members = []) {
+    if (!Array.isArray(members) || members.length === 0) {
+        return [];
+    }
+
+    const evaluated = await Promise.all(
+        members.map(async (member) => {
+            const target = member?.dial1 || member?.email || member?.agentGUID;
+            if (!target) {
+                return {
+                    member,
+                    status: null,
+                    eligible: false,
+                    notificationTier: 'none',
+                    reason: 'Missing dial1 target'
+                };
+            }
+
+            try {
+                const status = await agentStatusService.getStatusByIdentifier(target);
+                const canReceive = Boolean(status?.routing?.canReceiveCall);
+                console.log(
+                    `[DeliveryPlan Debug] dial1=${target} -> resolved=${status?.agentGUID}, state=${status?.state}, uiPresence=${status?.uiPresence}, canReceive=${status?.routing?.canReceiveCall}`
+                );
+
+
+                return {
+                    member,
+                    status,
+                    eligible: canReceive,
+                    notificationTier: status?.routing?.notificationTier || 'none',
+                    reason: status?.routing?.reason || 'Unknown routing state'
+                };
+            } catch (err) {
+                console.error(`[DeliveryPlan] Status lookup failed for ${target}:`, err.message);
+                return {
+                    member,
+                    status: null,
+                    eligible: false,
+                    notificationTier: 'none',
+                    reason: 'Status lookup error'
+                };
+            }
+        })
+    );
+
+    const eligible = evaluated.filter((item) => item.eligible);
+    const skipped = evaluated.filter((item) => !item.eligible);
+
+    if (skipped.length > 0) {
+        console.log(
+            '[DeliveryPlan] Skipped queue members:',
+            skipped.map((s) => `${s.member?.dial1 || 'unknown'} (${s.reason})`).join(', ')
+        );
+    }
+
+    return eligible;
+}
+
 const actionHandlers = {
     /**
      * Action: QUEUE / DISTRIBUTE CALL
@@ -64,7 +133,14 @@ const actionHandlers = {
 
         console.log(`📞 [Plan Action: QUEUE] "${name}" (${distribution})`);
 
-        for (const member of members) {
+        const eligibleEntries = await getEligibleQueueMembers(members);
+        if (eligibleEntries.length === 0) {
+            console.warn(`⚠️ [Plan Action: QUEUE] No eligible agents in "${name}"`);
+            return { status: 'no_eligible_agents', eligibleCount: 0 };
+        }
+
+        for (const entry of eligibleEntries) {
+            const { member, notificationTier } = entry;
             const targets = [member.dial1, member.dial2].filter(Boolean);
 
             for (const target of targets) {
@@ -75,18 +151,18 @@ const actionHandlers = {
                     if (io) {
                         const roomSockets = io.sockets.adapter.rooms.get(target);
                         if (roomSockets && roomSockets.size > 0) {
-                            console.log(`🔔 WebRTC Ringing: ${member.name} (${target})`);
+                            console.log(`🔔 WebRTC Ringing: ${member.name} (${target}) [tier: ${notificationTier}]`);
                             io.to(target).emit('incoming_call', {
                                 ...callPayload,
-                                queue_name: name
+                                queue_name: name,
+                                notification_tier: notificationTier
                             });
                         } else {
                             console.log(`💤 WebRTC Offline: ${member.name} (${target})`);
                         }
                     }
-                } 
+                }
 
-                // --- BRANCH B: PSTN Probe Call (Outbound Phone Call) ---
                 // --- BRANCH B: PSTN Probe Call (Outbound Phone Call) ---
                 else if (targetType === 'pstn') {
                     const formattedTarget = normalizePhoneNumber(target);
@@ -96,7 +172,20 @@ const actionHandlers = {
                         try {
                             const baseUrl = getBaseUrl();
                             const fromNumber = process.env.TWILIO_PHONE_NUMBER || process.env.TWILIO_CALLER_ID;
-                            const callbackUrl = `${baseUrl}/api/communicator/accept-probe?roomId=${encodeURIComponent(callPayload.roomId)}&callId=${encodeURIComponent(callPayload.call_id)}&agentName=${encodeURIComponent(member.name)}`;
+                            const agentIdentifier =
+                                member.email ||
+                                member.agentGUID ||
+                                entry.status?.agentGUID ||
+                                (typeof member.dial1 === 'string' && member.dial1.includes('@') ? member.dial1 : null) ||
+                                entry.status?.email ||
+                                member.name;
+
+                            const callbackUrl =
+                                `${baseUrl}/api/communicator/accept-probe` +
+                                `?roomId=${encodeURIComponent(callPayload.roomId)}` +
+                                `&callId=${encodeURIComponent(callPayload.call_id)}` +
+                                `&agentName=${encodeURIComponent(member.name)}` +
+                                `&agentId=${encodeURIComponent(agentIdentifier || member.name)}`;
 
                             const twiml = new twilio.twiml.VoiceResponse();
                             const gather = twiml.gather({
@@ -119,7 +208,6 @@ const actionHandlers = {
                             await redisClient.expire(`call:${callPayload.call_id}:probes`, 3600);
 
                             console.log(`✅ [PSTN Probe Queued] Sid: ${probeCall.sid}`);
-
                         } catch (err) {
                             console.error(`❌ PSTN Probe call failed to ${formattedTarget}:`, err.message);
                         }
@@ -128,9 +216,10 @@ const actionHandlers = {
             }
         }
 
-        return { status: 'distribution_initiated' };
+        return { status: 'distribution_initiated', eligibleCount: eligibleEntries.length };
     }
 };
+
 
 /**
  * Main Delivery Plan Processor
@@ -189,7 +278,14 @@ async function processDeliveryPlan(callPayload, routeRecord, reqApp) {
 /**
  * Atomically claims an inbound call, cancels remaining PSTN probes, and notifies WebRTC clients.
  */
-async function claimAndCleanupCall(callId, answeredByAgent, channel, reqApp, currentProbeSid = null) {
+async function claimAndCleanupCall(
+    callId,
+    answeredByAgent,
+    channel,
+    reqApp,
+    currentProbeSid = null,
+    answeredByName = null
+) {
     const redisKey = `call:${callId}`;
     const rawCallData = await redisClient.get(redisKey);
 
@@ -205,13 +301,48 @@ async function claimAndCleanupCall(callId, answeredByAgent, channel, reqApp, cur
         return { success: false, reason: 'already_answered', answeredBy: callPayload.answered_by };
     }
 
-    // 2. Update Call State in Redis
+    const nowIso = new Date().toISOString();
+    const legs = Array.isArray(callPayload.legs) ? [...callPayload.legs] : [];
+    legs.push({
+        leg_type: channel === 'pstn' ? 'pstn_probe_accept' : 'webrtc_accept',
+        agent_id: answeredByAgent,
+        agent_name: answeredByName || answeredByAgent,
+        channel,
+        probe_sid: currentProbeSid || null,
+        status: 'answered',
+        timestamp: nowIso
+    });
+
+    // 2. Update Call State in Redis (including first_agent, last_agent, and legs)
     callPayload.status = 'answered';
     callPayload.answered_by = answeredByAgent;
+    if (answeredByName) {
+        callPayload.answered_by_name = answeredByName;
+    }
     callPayload.answered_via = channel; // 'webrtc' or 'pstn'
-    callPayload.answered_at = new Date().toISOString();
+    callPayload.answered_at = nowIso;
+    callPayload.first_agent = callPayload.first_agent || answeredByAgent;
+    callPayload.last_agent = answeredByAgent;
+    callPayload.legs = legs;
+    callPayload.last_updated = nowIso;
 
     await redisClient.setEx(redisKey, 43200, JSON.stringify(callPayload));
+
+    // 2b. Start agent call session & mark Busy in Redis
+    if (answeredByAgent) {
+        try {
+            await agentStatusService.startCallSession(answeredByAgent, {
+                callGUID: callId,
+                channel: channel || 'pstn',
+                clientGUID: callPayload.client_id || null,
+                leadGUID: callPayload.lead_id || null,
+                opportunityGUID: callPayload.opportunity_id || null,
+                dtStart: nowIso
+            });
+        } catch (statusErr) {
+            console.error(`[ClaimCall] Failed to start session for ${answeredByAgent}:`, statusErr.message);
+        }
+    }
 
     // 3. Cancel outstanding Twilio PSTN Probes
     const probesKey = `call:${callId}:probes`;
@@ -219,35 +350,42 @@ async function claimAndCleanupCall(callId, answeredByAgent, channel, reqApp, cur
 
     if (probeSids && probeSids.length > 0 && twilioClient) {
         for (const probeSid of probeSids) {
-            // Don't cancel the active PSTN probe call that the agent is currently answering on
             if (probeSid === currentProbeSid) continue;
 
             try {
                 console.log(`🛑 Canceling pending PSTN probe call: ${probeSid}`);
-                // Updating status to 'completed' or 'canceled' hangs up the ringing phone
                 await twilioClient.calls(probeSid).update({ status: 'completed' });
             } catch (err) {
-                // Call may have already ended or been missed
                 console.log(`ℹ️ Probe ${probeSid} teardown notice: ${err.message}`);
             }
         }
         await redisClient.del(probesKey);
     }
 
-    // 4. Broadcast 'call_answered' event to all WebRTC clients to clear UI notifications
+    // 4. Broadcast 'dismiss_incoming_call' event so UI clients clear alerts and see who answered
     const io = reqApp.get('io');
     if (io) {
-        console.log(`📢 Broadcasting 'dismiss_incoming_call' for call: ${callId}`);
-        io.emit('dismiss_incoming_call', {
+        const claimMeta = {
             call_id: callId,
             answered_by: answeredByAgent,
-            channel: channel,
+            answered_by_name: answeredByName || answeredByAgent,
+            answered_via: channel,
+            channel,
             reason: 'answered'
+        };
+
+        io.emit('dismiss_incoming_call', claimMeta);
+
+        io.emit('call_updated', {
+            ...callPayload,
+            ...claimMeta
         });
     }
 
     return { success: true, callPayload };
 }
+
+
 
 module.exports = {
     getOuState,

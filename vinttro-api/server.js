@@ -4,6 +4,7 @@ require('dotenv').config();
 const express = require('express');
 const http = require('http'); // Required to wrap Express & Socket.io together
 const { Server } = require('socket.io');
+const cors = require('cors');
 
 const app = express();
 const server = http.createServer(app);
@@ -39,17 +40,32 @@ const communicatorRoutes = require('./routes/communicator');
 const taskRoutes = require('./routes/tasks');
 const importRoutes = require('./routes/import');
 const clientRoutes = require('./routes/clients');
+const agentRoutes = require('./routes/agents');
 
-// 1. GLOBAL CORS HANDLER FIRST (Ensures all errors return valid CORS headers)
-app.use((req, res, next) => {
-    res.header("Access-Control-Allow-Origin", "*");
-    res.header("Access-Control-Allow-Headers", "Origin, X-Requested-With, Content-Type, Accept");
-    res.header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-    if (req.method === 'OPTIONS') {
-        return res.sendStatus(200);
-    }
-    next();
-});
+const allowedOrigins = [
+    'http://localhost:8083',
+    'https://uat.vinttro.co.uk',
+    'https://prod.vinttro.co.uk',
+    'https://vinttro.co.uk'
+];
+
+const corsOptions = {
+    origin: function (origin, callback) {
+        // Allow non-browser / same-origin requests with no Origin header
+        if (!origin || allowedOrigins.includes(origin)) {
+            return callback(null, true);
+        }
+        return callback(new Error(`CORS not allowed for origin: ${origin}`));
+    },
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Origin', 'X-Requested-With', 'Content-Type', 'Accept', 'If-Match', 'Authorization'],
+    credentials: true,
+    optionsSuccessStatus: 200
+};
+
+// 1. CORS FIRST (Handles preflight OPTIONS before body parsers or routes)
+app.use(cors(corsOptions));
+app.options('*', cors(corsOptions));
 
 // 2. BODY PARSERS SECOND (With increased 25MB limits)
 app.use(express.json({ limit: '25mb' }));
@@ -67,20 +83,12 @@ app.get('/api/version', (req, res) => {
     });
 });
 
-const cors = require('cors');
-
-// Allow requests from your local WordPress instance
-app.use(cors({
-    origin: ['http://localhost:8083', 'https://uat.vinttro.co.uk', 'https://prod.vinttro.co.uk', 'https://vinttro.co.uk'],
-    methods: ['GET', 'POST'],
-    credentials: true
-}));
-
 // Mount Routers
 app.use('/api/communicator', communicatorRoutes);
 app.use('/api/tasks', taskRoutes);
 app.use('/api/import', importRoutes);
 app.use('/api/clients', clientRoutes);
+app.use('/api/agents', agentRoutes);
 
 const PORT = process.env.PORT || 3000;
 

@@ -142,6 +142,7 @@ function vinttro_render_agent_phone() {
             const rawNodeUrl = (urlParams.get('node') || phpNodeUrl || '').trim();
             const NODE_URL = rawNodeUrl ? rawNodeUrl.replace(/\/api\/?$/, '').replace(/\/+$/, '') : null;
 
+
             function requireNodeUrl() {
                 if (!NODE_URL) {
                     const msg = '[Softphone] Missing VINTTRO_NODE_URL in wp-config.php (or ?node= parameter); refusing to guess an environment URL.';
@@ -173,6 +174,24 @@ function vinttro_render_agent_phone() {
                 return cleaned;
             }
 
+            function normalizeAgentId(val) {
+                return String(val || '').replace(/^client:/i, '').trim().toLowerCase();
+            }
+
+            function isSameAgent(a, b) {
+                const na = normalizeAgentId(a);
+                const nb = normalizeAgentId(b);
+                return Boolean(na && nb && na === nb);
+            }
+            
+            function isAnsweredByCurrentAgent(data) {
+                if (!data) return false;
+                if (isSameAgent(data.answered_by, AGENT_ID)) return true;
+                if (data.answered_by_email && isSameAgent(data.answered_by_email, AGENT_ID)) return true;
+                if (data.answered_by_guid && isSameAgent(data.answered_by_guid, AGENT_ID)) return true;
+                return false;
+            }
+
             // 1. BroadcastChannel Inter-tab Bus
             const ctiBus = new BroadcastChannel('vinttro_cti_bus');
 
@@ -186,6 +205,11 @@ function vinttro_render_agent_phone() {
 
             function broadcastFullState() {
                 const reg = getPhoneRegistrationStatus();
+                const channel =
+                    currentCallData?.answered_via ||
+                    currentCallData?.channel ||
+                    (activeCall ? 'webrtc' : null);
+
                 ctiBus.postMessage({
                     action: 'FULL_STATE_SYNC',
                     phoneStatus: reg.status,
@@ -193,6 +217,7 @@ function vinttro_render_agent_phone() {
                     callState: currentCallState,
                     callData: currentCallData,
                     callStartTime: callStartTime,
+                    channel: channel,
                     isMuted: isMuted
                 });
             }
@@ -233,6 +258,7 @@ function vinttro_render_agent_phone() {
                     callStartTime = Date.now();
                     currentCallData = {
                         direction: 'Outbound',
+                        channel: 'webrtc',
                         to: formattedTo,
                         client_id: clientId,
                         contact_id: contactId,
@@ -241,7 +267,7 @@ function vinttro_render_agent_phone() {
                         client_name: clientName || formattedTo
                     };
 
-                    updateCallUI('ACTIVE', displayLabel);
+                    updateCallUI('ACTIVE', displayLabel, 'webrtc');
 
                     ctiBus.postMessage({
                         action: 'SYNC_CALL_ACTIVE',
@@ -249,6 +275,7 @@ function vinttro_render_agent_phone() {
                             displayName: displayLabel,
                             roomId: null,
                             callStartTime: callStartTime,
+                            channel: 'webrtc',
                             callData: currentCallData
                         }
                     });
@@ -337,11 +364,13 @@ function vinttro_render_agent_phone() {
                         bindActiveCallEvents(activeCall);
                         currentCallState = 'ACTIVE';
                         callStartTime = Date.now();
-                        if (currentCallData) {
-                            currentCallData = { ...currentCallData, ...payload };
-                        }
+                        currentCallData = {
+                            ...(currentCallData || {}),
+                            ...payload,
+                            channel: 'webrtc'
+                        };
 
-                        updateCallUI('ACTIVE', payload.displayName || 'Active Call');
+                        updateCallUI('ACTIVE', payload.displayName || 'Active Call', 'webrtc');
 
                         ctiBus.postMessage({
                             action: 'SYNC_CALL_ACTIVE',
@@ -349,6 +378,7 @@ function vinttro_render_agent_phone() {
                                 displayName: payload.displayName || 'Active Call',
                                 roomId: payload.roomId,
                                 callStartTime: callStartTime,
+                                channel: 'webrtc',
                                 callData: currentCallData
                             }
                         });
@@ -416,8 +446,27 @@ function vinttro_render_agent_phone() {
                 currentCallData = null;
                 callStartTime = null;
                 isMuted = false;
-                updateCallUI('IDLE', 'Ready for Calls');
+                updateCallUI('IDLE', 'Ready for Calls', null);
             }
+
+            function handleTerminatedCallSocket(data) {
+                if (!data) return;
+                const endedId = data.call_id || data.callSid;
+                const activeId = currentCallData?.call_id || currentCallData?.callSid;
+
+                const isCurrentCall =
+                    !activeId ||
+                    !endedId ||
+                    activeId === endedId ||
+                    isAnsweredByCurrentAgent(data);
+
+                if (isCurrentCall) {
+                    activeCall = null;
+                    resetCallState();
+                    ctiBus.postMessage({ action: 'SYNC_CALL_ENDED', payload: data });
+                }
+            }
+
 
             // 2. Socket.io Connection
             function initSocket() {
@@ -445,17 +494,84 @@ function vinttro_render_agent_phone() {
                     currentCallState = 'RINGING';
                     currentCallData = payload;
 
-                    updateCallUI('RINGING', payload.client_name || payload.from || 'Unknown Caller');
+                    updateCallUI('RINGING', payload.client_name || payload.from || 'Unknown Caller', null);
                     ctiBus.postMessage({ action: 'INCOMING_CALL_RINGING', payload: payload });
                 });
 
-                socket.on('call_updated', (data) => {
-                    if (['completed', 'canceled', 'failed'].includes(data.status)) {
-                        activeCall = null;
+                socket.on('dismiss_incoming_call', (data) => {
+                    const dismissedCallId = data?.call_id || data?.callId;
+                    const isAnsweredByMe = data?.reason === 'answered' && isAnsweredByCurrentAgent(data);
+
+                    // Let call_updated transition this agent into ACTIVE mobile call state
+                    if (isAnsweredByMe && data?.answered_via === 'pstn') {
+                        return;
+                    }
+
+                    if (currentCallState === 'RINGING' && (!dismissedCallId || currentCallData?.call_id === dismissedCallId)) {
                         resetCallState();
-                        ctiBus.postMessage({ action: 'SYNC_CALL_ENDED', payload: data });
+                        ctiBus.postMessage({ action: 'SYNC_CALL_DISMISSED', payload: data });
                     }
                 });
+
+                socket.on('call_updated', (data) => {
+                    if (!data) return;
+
+                    const incomingCallId = data.call_id || data.callSid;
+                    const isCurrentCall = !currentCallData?.call_id || currentCallData.call_id === incomingCallId;
+
+                    if (['completed', 'canceled', 'failed'].includes(data.status)) {
+                        if (isCurrentCall) {
+                            activeCall = null;
+                            resetCallState();
+                            ctiBus.postMessage({ action: 'SYNC_CALL_ENDED', payload: data });
+                        }
+                        return;
+                    }
+                    
+                    if (data.status === 'answered' && data.answered_via === 'pstn') {
+                        const matchedAgent = isAnsweredByCurrentAgent(data);
+                        console.log('[Softphone Mobile Answer Check]', {
+                            answered_by: data.answered_by,
+                            answered_by_email: data.answered_by_email,
+                            answered_by_guid: data.answered_by_guid,
+                            AGENT_ID: AGENT_ID,
+                            match: matchedAgent
+                        });
+                        if (matchedAgent) {
+                            currentCallState = 'ACTIVE';
+                            callStartTime = data.answered_at ? new Date(data.answered_at).getTime() : Date.now();
+                            currentCallData = {
+                                ...(currentCallData || {}),
+                                ...data,
+                                channel: 'pstn',
+                                answered_via: 'pstn'
+                            };
+
+                            const callerLabel = data.client_name || data.account_name || data.from || data.callerId || 'Mobile Call';
+                            updateCallUI('ACTIVE', `${callerLabel} (Mobile)`, 'pstn');
+
+                            ctiBus.postMessage({
+                                action: 'SYNC_CALL_ACTIVE',
+                                payload: {
+                                    displayName: callerLabel,
+                                    roomId: data.roomId || null,
+                                    callStartTime: callStartTime,
+                                    channel: 'pstn',
+                                    answeredVia: 'pstn',
+                                    callData: currentCallData
+                                }
+                            });
+                        } else if (currentCallState === 'RINGING' && isCurrentCall) {
+                            resetCallState();
+                            ctiBus.postMessage({ action: 'SYNC_CALL_DISMISSED', payload: data });
+                        }
+                    }
+                });
+            
+                socket.on('call_ended', (data) => {
+                    handleTerminatedCallSocket(data);
+                });
+
             }
 
             // 3. Twilio WebRTC
@@ -524,13 +640,13 @@ function vinttro_render_agent_phone() {
                 if (label) label.innerText = text;
             }
 
-            function updateCallUI(state, text) {
+            function updateCallUI(state, text, channel = null) {
                 const stateEl = document.getElementById('call-state');
                 const targetEl = document.getElementById('call-target');
                 const timerEl = document.getElementById('call-timer');
                 const cardEl = document.getElementById('call-card');
 
-                stateEl.innerText = state;
+                stateEl.innerText = state === 'ACTIVE' && channel === 'pstn' ? 'ACTIVE · MOBILE' : state;
                 targetEl.innerText = text;
 
                 if (state === 'ACTIVE') {

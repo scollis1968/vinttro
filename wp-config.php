@@ -142,7 +142,7 @@ define('VINTTRO_API_BASE', 'http://localhost:3005/api');
 define('VINTTRO_NODE_URL', 'http://localhost:3005');
 
 if (!defined('VINTTRO_API_PUBLIC_URL')) {
-    define('VINTTRO_API_PUBLIC_URL', getenv('VINTTRO_API_PUBLIC_URL') ?: 'http://localhost:3000');
+    define('VINTTRO_API_PUBLIC_URL', getenv('VINTTRO_API_PUBLIC_URL') ?: 'http://127.0.0.1:3000');
 }
 
 /* That's all, stop editing! Happy publishing. */

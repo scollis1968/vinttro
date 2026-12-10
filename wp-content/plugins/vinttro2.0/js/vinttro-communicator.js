@@ -30,6 +30,26 @@
         let callTimerInterval = null;
         let callStartTime = null;
 
+        function mergeCallPayload(existing, incoming) {
+            if (!incoming && !existing) return null;
+            if (!incoming) return existing;
+            if (!existing) return incoming;
+
+            return {
+                ...existing,
+                ...incoming,
+                callerId: incoming.callerId || incoming.from || existing.callerId || existing.from || null,
+                from: incoming.from || incoming.callerId || existing.from || existing.callerId || null,
+                client_name: incoming.client_name || existing.client_name || null,
+                account_name: incoming.account_name || existing.account_name || null,
+                client_id: incoming.client_id || existing.client_id || null,
+                contact_id: incoming.contact_id || existing.contact_id || null,
+                client_matches: (incoming.client_matches && incoming.client_matches.length)
+                    ? incoming.client_matches
+                    : (existing.client_matches || [])
+            };
+        }
+
         // ==========================================================
         // 1. BROADCASTCHANNEL IPC (Synchronized Inter-tab Bus)
         // ==========================================================
@@ -51,11 +71,11 @@
                 if (data.callState === 'RINGING' && data.callData) {
                     handleIncomingCallEvent(data.callData);
                 } else if (data.callState === 'ACTIVE' && data.callData) {
-                    activeCallPayload = data.callData;
+                    activeCallPayload = mergeCallPayload(activeCallPayload, data.callData);
                     setCallBarState('active', {
                         ...getCallerDisplayPayload(activeCallPayload),
-                        roomId: data.callData.roomId,
-                        channel: data.channel || data.callData.answered_via || 'webrtc'
+                        roomId: activeCallPayload.roomId,
+                        channel: data.channel || activeCallPayload.answered_via || 'webrtc'
                     });
                     startCallTimer(data.callStartTime);
                     applyMuteUI(data.isMuted);
@@ -84,14 +104,15 @@
                     'webrtc';
 
                 stopRingtoneAudio();
-                activeCallPayload = payload.callData || activeCallPayload;
+                activeCallPayload = mergeCallPayload(activeCallPayload, payload.callData);
                 setCallBarState('active', {
                     ...getCallerDisplayPayload(activeCallPayload),
-                    roomId: payload.roomId,
+                    roomId: payload.roomId || activeCallPayload?.roomId,
                     channel
                 });
                 startCallTimer(payload.callStartTime);
                 $('#vinttro-incoming-call-card').slideUp(200);
+                console.log('[Accept Click activeCallPayload]:', activeCallPayload);
                 launchUnknownCallerDrawer(activeCallPayload);
 
                 window.dispatchEvent(new CustomEvent('vinttro:call-active', {
@@ -107,7 +128,7 @@
                 stopRingtoneAudio();
                 setCallBarState('idle');
                 $('#vinttro-incoming-call-card').slideUp(200);
-                if (window.VispUnknownCallerBar) window.VispUnknownCallerBar.onCallEnded(); // <-- ADD HERE
+                if (window.VispUnknownCallerBar) window.VispUnknownCallerBar.onCallEnded();
             }
             else if (action === 'MUTE_STATE_CHANGED') {
                 applyMuteUI(muted);
@@ -475,7 +496,7 @@
 
             startCallTimer(Date.now());
             $('#vinttro-incoming-call-card').slideUp(200);
-            launchUnknownCallerDrawer(activeCallPayload); // <-- ADD HERE (~line 433)
+            launchUnknownCallerDrawer(activeCallPayload);
         });
 
         // DISMISS / REJECT CALL
@@ -490,7 +511,7 @@
         $(document).on('click', '#vinttro-hdr-end, #vinttro-rtc-disconnect', function() {
             ctiBus.postMessage({ action: 'HANGUP_CALL' });
             setCallBarState('idle');
-            if (window.VispUnknownCallerBar) window.VispUnknownCallerBar.onCallEnded(); // <-- ADD HERE
+            if (window.VispUnknownCallerBar) window.VispUnknownCallerBar.onCallEnded();
         });
 
         // MUTE / UNMUTE MICROPHONE
@@ -545,13 +566,21 @@
                 payload.client_id ||
                 (payload.client_matches && payload.client_matches.length > 0)
             );
-
             if (hasClient) return;
 
+            const callerNumber = payload.callerId || payload.from || payload.cli || '';
+            const existingCli = window.VispUnknownCallerBar._state?.rawCli || '';
+            const resolvedCallId = payload.call_id || payload.callSid || null;
+            const sameCallId = resolvedCallId && resolvedCallId === window.VispUnknownCallerBar._state?.callId;
+
+            if (!callerNumber && sameCallId && existingCli) {
+                return;
+            }
+
             window.VispUnknownCallerBar.onCallAnswered({
-                cli: payload.fromNumber || payload.from || payload.callerId || '',
-                callId: payload.call_id || payload.callSid || `vinttro-${Date.now()}`,
-                isKnownCrmMatch: false
+                cli: callerNumber,
+                callId: resolvedCallId || `vinttro-${Date.now()}`,
+                isKnownCrmMatch: Boolean(payload.client_id || payload.contact_id)
             });
         }
     });

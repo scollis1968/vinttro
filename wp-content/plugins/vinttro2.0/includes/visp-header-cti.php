@@ -99,35 +99,18 @@ function visp_render_cti_header() {
             </div>
         </div>
 
-        <!-- 3. Right: Presence & Account -->
+        <!-- 3. Right: Search / Create, Presence & Account -->
         <div class="vinttro-hdr-right-actions">
-            <div id="visp-header-search" class="visp-search">
-            <div class="visp-search__input-wrap">
-                <svg class="visp-search__icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8">
-                <circle cx="8.5" cy="8.5" r="5.75" />
-                <path d="M13 13l4.25 4.25" stroke-linecap="round" />
-                </svg>
-
-                <input
-                type="text"
-                id="visp-search-input"
-                class="visp-search__input"
-                placeholder="Search client, company, postcode or reg..."
-                autocomplete="off"
-                spellcheck="false"
-                aria-label="Search clients"
+            <button
+                type="button"
+                id="visp-header-lookup-btn"
+                class="visp-header-btn"
                 aria-expanded="false"
-                aria-controls="visp-search-popover"
-                />
-
-                <span id="visp-search-spinner" class="visp-search__spinner" hidden></span>
-                <button type="button" id="visp-search-clear" class="visp-search__clear" title="Clear search" hidden>&times;</button>
-                <kbd class="visp-search__kbd">/</kbd>
-            </div>
-
-            <!-- Floating Grouped Results Popover -->
-            <div id="visp-search-popover" class="visp-search__popover" role="listbox" hidden></div>
-            </div>
+                aria-controls="visp-uc-panel"
+                title="Search clients, postcodes, regs, or create a Lead/Contact"
+            >
+                Search / Create
+            </button>
 
             <?php
             $agent_guid = visp_get_agent_guid( $current_user->ID );

@@ -142,7 +142,6 @@ function vinttro_render_agent_phone() {
             const rawNodeUrl = (urlParams.get('node') || phpNodeUrl || '').trim();
             const NODE_URL = rawNodeUrl ? rawNodeUrl.replace(/\/api\/?$/, '').replace(/\/+$/, '') : null;
 
-
             function requireNodeUrl() {
                 if (!NODE_URL) {
                     const msg = '[Softphone] Missing VINTTRO_NODE_URL in wp-config.php (or ?node= parameter); refusing to guess an environment URL.';
@@ -172,6 +171,15 @@ function vinttro_render_agent_phone() {
                 if (cleaned.startsWith('0')) cleaned = '+44' + cleaned.slice(1);
                 if (!cleaned.startsWith('+')) cleaned = '+' + cleaned;
                 return cleaned;
+            }
+
+            function normalizeCallData(raw) {
+                if (!raw || typeof raw !== 'object') return null;
+                const cli = raw.callerId || raw.from || raw.From || raw.cli || raw.caller_id || null;
+                return {
+                    ...raw,
+                    ...(cli ? { callerId: cli, from: cli } : {})
+                };
             }
 
             function normalizeAgentId(val) {
@@ -205,9 +213,10 @@ function vinttro_render_agent_phone() {
 
             function broadcastFullState() {
                 const reg = getPhoneRegistrationStatus();
+                const cleanCallData = normalizeCallData(currentCallData);
                 const channel =
-                    currentCallData?.answered_via ||
-                    currentCallData?.channel ||
+                    cleanCallData?.answered_via ||
+                    cleanCallData?.channel ||
                     (activeCall ? 'webrtc' : null);
 
                 ctiBus.postMessage({
@@ -215,7 +224,7 @@ function vinttro_render_agent_phone() {
                     phoneStatus: reg.status,
                     phoneText: reg.text,
                     callState: currentCallState,
-                    callData: currentCallData,
+                    callData: cleanCallData,
                     callStartTime: callStartTime,
                     channel: channel,
                     isMuted: isMuted
@@ -256,7 +265,7 @@ function vinttro_render_agent_phone() {
                     const displayLabel = clientName ? `${clientName} (${formattedTo})` : formattedTo;
                     currentCallState = 'ACTIVE';
                     callStartTime = Date.now();
-                    currentCallData = {
+                    currentCallData = normalizeCallData({
                         direction: 'Outbound',
                         channel: 'webrtc',
                         to: formattedTo,
@@ -265,7 +274,7 @@ function vinttro_render_agent_phone() {
                         opportunity_id: opportunityId,
                         task_id: taskId,
                         client_name: clientName || formattedTo
-                    };
+                    });
 
                     updateCallUI('ACTIVE', displayLabel, 'webrtc');
 
@@ -364,19 +373,20 @@ function vinttro_render_agent_phone() {
                         bindActiveCallEvents(activeCall);
                         currentCallState = 'ACTIVE';
                         callStartTime = Date.now();
-                        currentCallData = {
+                        currentCallData = normalizeCallData({
                             ...(currentCallData || {}),
-                            ...payload,
+                            ...(payload || {}),
                             channel: 'webrtc'
-                        };
+                        });
 
-                        updateCallUI('ACTIVE', payload.displayName || 'Active Call', 'webrtc');
+                        const label = payload?.displayName || currentCallData?.callerId || currentCallData?.from || 'Active Call';
+                        updateCallUI('ACTIVE', label, 'webrtc');
 
                         ctiBus.postMessage({
                             action: 'SYNC_CALL_ACTIVE',
                             payload: {
-                                displayName: payload.displayName || 'Active Call',
-                                roomId: payload.roomId,
+                                displayName: label,
+                                roomId: payload?.roomId,
                                 callStartTime: callStartTime,
                                 channel: 'webrtc',
                                 callData: currentCallData
@@ -467,7 +477,6 @@ function vinttro_render_agent_phone() {
                 }
             }
 
-
             // 2. Socket.io Connection
             function initSocket() {
                 let baseUrl;
@@ -492,10 +501,10 @@ function vinttro_render_agent_phone() {
                 socket.on('incoming_call', (payload) => {
                     console.log('[Socket] Incoming call received', payload);
                     currentCallState = 'RINGING';
-                    currentCallData = payload;
+                    currentCallData = normalizeCallData(payload);
 
-                    updateCallUI('RINGING', payload.client_name || payload.from || 'Unknown Caller', null);
-                    ctiBus.postMessage({ action: 'INCOMING_CALL_RINGING', payload: payload });
+                    updateCallUI('RINGING', currentCallData?.client_name || currentCallData?.from || 'Unknown Caller', null);
+                    ctiBus.postMessage({ action: 'INCOMING_CALL_RINGING', payload: currentCallData });
                 });
 
                 socket.on('dismiss_incoming_call', (data) => {
@@ -540,21 +549,21 @@ function vinttro_render_agent_phone() {
                         if (matchedAgent) {
                             currentCallState = 'ACTIVE';
                             callStartTime = data.answered_at ? new Date(data.answered_at).getTime() : Date.now();
-                            currentCallData = {
+                            currentCallData = normalizeCallData({
                                 ...(currentCallData || {}),
                                 ...data,
                                 channel: 'pstn',
                                 answered_via: 'pstn'
-                            };
+                            });
 
-                            const callerLabel = data.client_name || data.account_name || data.from || data.callerId || 'Mobile Call';
+                            const callerLabel = currentCallData?.client_name || currentCallData?.account_name || currentCallData?.from || currentCallData?.callerId || 'Mobile Call';
                             updateCallUI('ACTIVE', `${callerLabel} (Mobile)`, 'pstn');
 
                             ctiBus.postMessage({
                                 action: 'SYNC_CALL_ACTIVE',
                                 payload: {
                                     displayName: callerLabel,
-                                    roomId: data.roomId || null,
+                                    roomId: currentCallData?.roomId || null,
                                     callStartTime: callStartTime,
                                     channel: 'pstn',
                                     answeredVia: 'pstn',
@@ -571,7 +580,6 @@ function vinttro_render_agent_phone() {
                 socket.on('call_ended', (data) => {
                     handleTerminatedCallSocket(data);
                 });
-
             }
 
             // 3. Twilio WebRTC

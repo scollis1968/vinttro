@@ -19,6 +19,26 @@ function resolveAccountPhoneSlot(requestedSlot) {
     return 'phone_alternate';
 }
 
+function sanitizeIncomingCli(rawCliE164 = '', formattedCli = '') {
+    const rawStr = String(rawCliE164 || '').trim();
+    const fmtStr = String(formattedCli || '').trim();
+
+    const isPlaceholderLabel = (val) =>
+        !val ||
+        /^(withheld|unknown|anonymous|private|restricted|unavailable|n\/a)/i.test(val) ||
+        !/\d{5,}/.test(val.replace(/[^\d+]/g, ''));
+
+    const cleanFormatted = isPlaceholderLabel(fmtStr) ? '' : fmtStr;
+    const cleanRaw = isPlaceholderLabel(rawStr) ? '' : rawStr;
+    const normalized = normalizeCli(cleanRaw || cleanFormatted) || '';
+    const displayPhone = cleanFormatted || normalized || '';
+
+    return {
+        normalizedCli: normalized,
+        displayPhone
+    };
+}
+
 /**
  * Ensures client_summary:<clientId> exists in Redis and reflects newly created/linked data
  * so opening the client on a callback works immediately without waiting for a full sync.
@@ -95,13 +115,13 @@ async function handleScenario2(req, res) {
             return res.status(400).json({ error: 'target_client_id or target_id is required for scenario_2' });
         }
 
-        const normalizedCli = normalizeCli(raw_cli_e164 || formatted_cli);
+        const { normalizedCli, displayPhone } = sanitizeIncomingCli(raw_cli_e164, formatted_cli);
         if (!normalizedCli) {
             return res.status(400).json({ error: 'A valid phone number (raw_cli_e164 or formatted_cli) is required' });
         }
 
         const requestedSlot = ALLOWED_PHONE_SLOTS.has(phone_slot) ? phone_slot : 'phone_work';
-        const displayPhone = String(formatted_cli || normalizedCli).trim();
+        const effectiveDisplayPhone = displayPhone || normalizedCli;
 
         // 1. Fetch current Account record from SuiteCRM so we respect existing numbers & get canonical name
         let accountRecord = null;
@@ -121,7 +141,11 @@ async function handleScenario2(req, res) {
         let finalSlot = requestedSlot;
         const existingInRequestedSlot = String(currentAttr[requestedSlot] || '').trim();
 
-        if (existingInRequestedSlot && existingInRequestedSlot !== displayPhone && existingInRequestedSlot !== normalizedCli) {
+        if (
+            existingInRequestedSlot &&
+            existingInRequestedSlot !== effectiveDisplayPhone &&
+            existingInRequestedSlot !== normalizedCli
+        ) {
             if (collision_choice === 'replace') {
                 finalSlot = requestedSlot;
             } else if (!String(currentAttr.phone_other || '').trim()) {
@@ -130,17 +154,17 @@ async function handleScenario2(req, res) {
         }
 
         await suitecrm.updateRecord('Accounts', clientId, {
-            [finalSlot]: displayPhone
+            [finalSlot]: effectiveDisplayPhone
         });
 
         // 3. Create SuiteCRM Call activity & link to Account (and Opportunity if present)
         const subjectText =
             String(call_subject || '').trim() ||
-            `Inbound call from ${displayPhone} — ${resolvedAccountName}`;
+            `Inbound call from ${effectiveDisplayPhone} — ${resolvedAccountName}`;
 
         const descriptionParts = [];
         if (notes && String(notes).trim()) descriptionParts.push(String(notes).trim());
-        descriptionParts.push(`CLI: ${displayPhone} (${normalizedCli})`);
+        descriptionParts.push(`CLI: ${effectiveDisplayPhone} (${normalizedCli})`);
         if (telephony_call_id) descriptionParts.push(`Call ID: ${telephony_call_id}`);
         if (target_opportunity_id) descriptionParts.push(`Opportunity ID: ${target_opportunity_id}`);
 
@@ -246,8 +270,15 @@ async function handleScenario1(req, res) {
         const fullName = `${first} ${last}`.trim();
         const selectedProduct = String(product_c || line_of_business_c || '').trim();
         const companyName = String(account_name).trim();
-        const normalizedCli = normalizeCli(raw_cli_e164 || formatted_cli);
-        const displayPhone = String(formatted_cli || normalizedCli || '').trim();
+
+        const { normalizedCli, displayPhone } = sanitizeIncomingCli(raw_cli_e164, formatted_cli);
+        console.log('[handleScenario1 CLI]', {
+            raw_cli_e164,
+            formatted_cli,
+            normalizedCli,
+            displayPhone
+        });
+
         const trimmedEmail = String(email1 || '').trim();
         const trimmedNotes = String(notes || '').trim();
 
@@ -381,8 +412,9 @@ async function handleScenario1(req, res) {
             });
         }
 
+        let cachedSummary = null;
         if (primaryAccountId) {
-            await ensureClientSummaryCached({
+            cachedSummary = await ensureClientSummaryCached({
                 clientId: primaryAccountId,
                 clientName: primaryAccountName,
                 isPrivate: !commercialAccountId,
@@ -391,11 +423,20 @@ async function handleScenario1(req, res) {
                 primaryAddress: '',
                 newOpportunity: createdOpportunitySummary
             });
+
+            await indexClientInActiveSearch({
+                clientId: primaryAccountId,
+                contactName: fullName,
+                companyName: primaryAccountName,
+                postcode: '',
+                opportunities: cachedSummary?.opportunities || (createdOpportunitySummary ? [createdOpportunitySummary] : [])
+            });
         }
 
         return res.status(200).json({
             success: true,
             scenario: 'scenario_1',
+            client_id: primaryAccountId,
             private_account_id: privateAccountId,
             contact_id: contactId,
             commercial_account_id: commercialAccountId,
@@ -426,8 +467,7 @@ async function handleScenario3(req, res) {
             notes = ''
         } = req.body || {};
 
-        const normalizedCli = normalizeCli(raw_cli_e164 || formatted_cli);
-        const displayPhone = String(formatted_cli || normalizedCli || '').trim();
+        const { normalizedCli, displayPhone } = sanitizeIncomingCli(raw_cli_e164, formatted_cli);
         const fullName = `${first_name} ${last_name}`.trim() || account_name || 'Acturis Client';
 
         const contactAttrs = {
@@ -438,7 +478,7 @@ async function handleScenario3(req, res) {
             account_name: String(account_name).trim(),
             known_client_verified_c: Boolean(known_client_verified_c),
             description: String(notes || '').trim(),
-            [phone_slot]: displayPhone
+            ...(displayPhone ? { [phone_slot]: displayPhone } : {})
         };
 
         const created = await suitecrm.createRecord('Contacts', contactAttrs);
@@ -449,7 +489,7 @@ async function handleScenario3(req, res) {
                 name: `Acturis Cleanup: ${fullName} (${acturis_ref_c || primary_address_postalcode})`,
                 status: 'Not Started',
                 priority: 'Medium',
-                description: `CLI: ${displayPhone}\nActuris Ref: ${acturis_ref_c}\nPostcode: ${primary_address_postalcode}\n${notes || ''}`.trim(),
+                description: `CLI: ${displayPhone || 'None'}\nActuris Ref: ${acturis_ref_c}\nPostcode: ${primary_address_postalcode}\n${notes || ''}`.trim(),
                 parent_type: 'Contacts',
                 parent_id: contactId
             });

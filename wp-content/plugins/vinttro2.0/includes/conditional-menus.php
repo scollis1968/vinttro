@@ -160,7 +160,8 @@ function custom_login_redirect( $redirect_to, $request, $user ) {
 
     // 2. Safely allow administrators to go to the back-end.
     if ( in_array( 'administrator', (array) $user->roles ) ) {
-        return $redirect_to; 
+        //return $redirect_to; 
+        return home_url( '/visp/' );
     }
 
     // 4. Check if 'vinttro_fleets' exists and is not empty.

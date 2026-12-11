@@ -36,6 +36,72 @@ exports.getSummary = async (req, res) => {
     }
 };
 
+exports.createOpportunity = async (req, res) => {
+    try {
+        const clientId = String(req.params.clientId || '').trim();
+        const {
+            name,
+            product,
+            sales_stage,
+            amount,
+            date_closed,
+            description,
+            account_id
+        } = req.body || {};
+
+        if (!clientId) {
+            return res.status(400).json({ error: 'clientId is required' });
+        }
+
+        const trimmedName = String(name || '').trim();
+        if (!trimmedName) {
+            return res.status(400).json({ error: 'Opportunity name is required' });
+        }
+
+        if (typeof clientCacheService.createOpportunity !== 'function') {
+            return res.status(501).json({
+                error: 'createOpportunity is not yet implemented on clientCacheService',
+                hint: 'Add createOpportunity(clientId, data) to services/clientCacheService.js to create the SuiteCRM record.'
+            });
+        }
+
+        const created = await clientCacheService.createOpportunity(clientId, {
+            accountId: account_id || clientId,
+            name: trimmedName,
+            product: product || '',
+            salesStage: sales_stage || 'Negotiation/Review',
+            amount: amount !== undefined && amount !== null && amount !== '' ? Number(amount) : null,
+            dateClosed: date_closed || null,
+            description: description ? String(description).trim() : ''
+        });
+
+        // Refresh Redis summary for this client so the new opportunity tab is available immediately
+        if (typeof clientCacheService.syncClientFromSuiteCRM === 'function') {
+            await clientCacheService.syncClientFromSuiteCRM(clientId);
+        } else if (typeof clientCacheService.syncClientsFromSuiteCRM === 'function') {
+            await clientCacheService.syncClientsFromSuiteCRM({ clientId });
+        }
+
+        const createdId =
+            created?.id ||
+            created?.opportunity?.id ||
+            created?.data?.id ||
+            null;
+
+        return res.status(201).json({
+            success: true,
+            id: createdId,
+            opportunity: created?.opportunity || created || null
+        });
+    } catch (err) {
+        console.error('[Create Opportunity Error]:', err);
+        return res.status(500).json({
+            error: 'Failed to create opportunity',
+            details: err.message
+        });
+    }
+};
+
 exports.syncSuiteCRM = async (req, res) => {
     try {
         const clientId = (req.body && req.body.clientId) || req.query.clientId || null;

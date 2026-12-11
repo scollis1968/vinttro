@@ -37,12 +37,12 @@ async function getClientByCli(rawCli) {
     try {
         // 1. Get current active dataset version
         const activeVersion = await redisClient.get('client_cli:active_version');
-        const redisKey = activeVersion 
-            ? `client_cli:${activeVersion}:${cli}` 
+        const redisKey = activeVersion
+            ? `client_cli:${activeVersion}:${cli}`
             : `client_cli:${cli}`;
 
         const rawData = await redisClient.get(redisKey);
-        
+
         if (rawData) {
             const matches = JSON.parse(rawData);
             return {
@@ -114,6 +114,7 @@ async function syncClientsFromSuiteCRM() {
             tab_label: oppAttr.name || 'Policy',
             tab_tooltip: oppAttr.description || oppAttr.name || '',
             status: oppAttr.sales_stage || 'active',
+            product: oppAttr.product_c || null,
             raw: oppAttr
         });
     }
@@ -258,7 +259,8 @@ async function syncClientsFromSuiteCRM() {
     if (commandCount % BATCH_SIZE !== 0) {
         await pipeline.exec();
     }
-// 6b. Build and write versioned search index (ZSET + Trigrams) before swapping active_version
+
+    // 6b. Build and write versioned search index (ZSET + Trigrams) before swapping active_version
     const searchIndexData = buildSearchIndexData({
         accounts,
         contacts,
@@ -294,6 +296,7 @@ async function syncClientsFromSuiteCRM() {
         duration_seconds: parseFloat(duration)
     };
 }
+
 /**
  * Asynchronously unlinks previous version keys using Redis SCAN
  */
@@ -323,7 +326,7 @@ async function cleanupOldVersionKeys(pattern) {
 async function saveClientRecord(data) {
     const activeVersion = await redisClient.get('client_cli:active_version') || 'v_live';
     const cli = normalizeCli(data.cli);
-    
+
     if (!cli) throw new Error('A valid phone number (CLI) is required');
 
     const key = `client_cli:${activeVersion}:${cli}`;
@@ -366,13 +369,8 @@ async function deleteClientRecord(rawCli) {
     return { redisKey, removed: removed > 0 };
 }
 
-// Add to vinttro-api/services/clientCacheService.js
-
 /**
  * Save or overwrite the structured Client Summary document for the Agent Dashboard
- * @param {string} clientId - SuiteCRM Account/Client ID
- * @param {object} summaryData - The parsed JSON structure (details, opportunities, retail)
- * @param {number} [ttlSeconds=0] - Optional TTL (0 = persist until next sync/update)
  */
 async function saveClientSummary(clientId, summaryData, ttlSeconds = 0) {
     if (!clientId) throw new Error('clientId is required to cache client summary');
@@ -381,7 +379,7 @@ async function saveClientSummary(clientId, summaryData, ttlSeconds = 0) {
     }
 
     const key = `client_summary:${clientId}`;
-    
+
     // Inject/standardize metadata
     const payload = {
         ...summaryData,
@@ -402,7 +400,6 @@ async function saveClientSummary(clientId, summaryData, ttlSeconds = 0) {
 
 /**
  * Fetch the Client Summary document by Client ID for the Agent Dashboard
- * @param {string} clientId 
  */
 async function getClientSummary(clientId) {
     if (!clientId) return null;
@@ -419,6 +416,50 @@ async function getClientSummary(clientId) {
         return null;
     }
 }
+
+/**
+ * Create a new Opportunity record in SuiteCRM linked to the client's Account.
+ */
+async function createOpportunity(clientId, data) {
+    const accountId = data.accountId || clientId;
+    const attributes = {
+        name: data.name,
+        sales_stage: data.salesStage || 'Negotiation/Review',
+        product_c: data.product || '',
+        description: data.description || '',
+        account_id: accountId
+    };
+
+    if (data.amount !== null && data.amount !== undefined && !Number.isNaN(Number(data.amount))) {
+        attributes.amount = String(data.amount);
+        attributes.amount_usdollar = String(data.amount);
+    }
+
+    if (data.dateClosed) {
+        attributes.date_closed = data.dateClosed;
+    }
+
+    const relationships = {
+        accounts: {
+            data: { type: 'Accounts', id: accountId }
+        }
+    };
+
+    if (typeof suitecrmService.createRecord === 'function') {
+        const res = await suitecrmService.createRecord('Opportunities', attributes, relationships);
+        return res?.data || res;
+    }
+
+    if (typeof suitecrmService.createOpportunity === 'function') {
+        const res = await suitecrmService.createOpportunity({ ...attributes, relationships });
+        return res?.data || res;
+    }
+
+    throw new Error(
+        'suitecrmService.createRecord is not defined; check vinttro-api/services/suitecrm.js and wire the SuiteCRM POST/create helper.'
+    );
+}
+
 /**
  * Targeted single-client sync: Builds and caches client_summary:<clientId>
  * in Redis from SuiteCRM without running a full dataset sync.
@@ -443,13 +484,16 @@ async function syncClientFromSuiteCRM(clientId) {
     const isPrivate = String(accAttr.industry || '').trim().toLowerCase() === 'private';
 
     let opportunities = [];
-    if (typeof suitecrmService.getModuleRecords === 'function') {
+    if (typeof suitecrmService.getAllOpportunities === 'function') {
         try {
-            const oppRes = await suitecrmService.getModuleRecords('Opportunities', {
-                'filter[account_id][eq]': clientId,
-                'page[size]': '50'
+            const allOpps = await suitecrmService.getAllOpportunities();
+            const clientOpps = (allOpps || []).filter((opp) => {
+                const oppAttr = opp.attributes || opp;
+                const linkedAccId = oppAttr.account_id || opp.relationships?.accounts?.data?.id;
+                return String(linkedAccId) === String(clientId);
             });
-            opportunities = (oppRes?.data || []).map((opp) => {
+
+            opportunities = clientOpps.map((opp) => {
                 const oppAttr = opp.attributes || opp;
                 return {
                     id: opp.id,
@@ -457,6 +501,7 @@ async function syncClientFromSuiteCRM(clientId) {
                     tab_label: oppAttr.name || 'Policy',
                     tab_tooltip: oppAttr.description || oppAttr.name || '',
                     status: oppAttr.sales_stage || 'active',
+                    product: oppAttr.product_c || null,
                     raw: oppAttr
                 };
             });
@@ -482,10 +527,9 @@ async function syncClientFromSuiteCRM(clientId) {
     };
 
     const saved = await saveClientSummary(clientId, summaryData);
-    return { success: true, ...saved };
+    return { success: true, opportunities_count: opportunities.length, ...saved };
 }
 
-// Export the new methods alongside existing ones
 module.exports = {
     normalizeCli,
     getClientByCli,
@@ -494,5 +538,6 @@ module.exports = {
     saveClientRecord,
     deleteClientRecord,
     saveClientSummary,
-    getClientSummary
+    getClientSummary,
+    createOpportunity
 };

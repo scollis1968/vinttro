@@ -57,8 +57,9 @@ async function getAccessToken() {
 
 /**
  * Generic JSON API Record Creator for SuiteCRM V8
+ * Optionally links relationships (e.g. { accounts: { data: { type: 'Accounts', id: accountId } } })
  */
-async function createRecord(moduleName, attributes) {
+async function createRecord(moduleName, attributes, relationships = null) {
     const token = await getAccessToken();
     const apiUrl = `${SUITECRM_URL}/V8/module`;
 
@@ -84,7 +85,31 @@ async function createRecord(moduleName, attributes) {
         throw new Error(`SuiteCRM V8 module write failed (${response.status}): ${errText}`);
     }
 
-    return await response.json();
+    const createdJson = await response.json();
+    const createdId = createdJson?.data?.id;
+
+    if (createdId && relationships && typeof relationships === 'object') {
+        for (const [linkName, relBody] of Object.entries(relationships)) {
+            if (!relBody?.data) continue;
+            const relUrl = `${SUITECRM_URL}/V8/module/${moduleName}/${createdId}/relationships/${linkName}`;
+            const relRes = await fetch(relUrl, {
+                method: 'POST',
+                headers: {
+                    'Authorization': `Bearer ${token}`,
+                    'Content-Type': 'application/vnd.api+json',
+                    'Accept': 'application/vnd.api+json'
+                },
+                body: JSON.stringify({ data: relBody.data })
+            });
+
+            if (!relRes.ok) {
+                const relErr = await relRes.text();
+                console.warn(`[SuiteCRM V8 Warning] Could not link ${linkName} for ${moduleName}/${createdId} (${relRes.status}): ${relErr}`);
+            }
+        }
+    }
+
+    return createdJson;
 }
 
 /**

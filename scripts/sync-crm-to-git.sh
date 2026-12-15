@@ -89,7 +89,7 @@ docker exec "$CONTAINER_NAME" tar -C "$CRM_PATH/public/legacy" \
     --exclude="custom/working" \
     --exclude="*.save" \
     --exclude="custom/modulebuilder/builds" \
-    -cf - custom | tar -C "$TARGET_LEGACY" --overwrite --no-same-owner --no-same-permissions -xf -
+    -cf - custom | tar -C "$TARGET_LEGACY" --overwrite --no-overwrite-dir -m --no-same-owner --no-same-permissions -xf -
 
 # --- 6. SYNC SUITECRM FRONTEND & EXTENSION ASSETS ---
 echo "🎨 Syncing UI extensions and frontend bundles..."

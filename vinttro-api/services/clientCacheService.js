@@ -28,6 +28,35 @@ function normalizeCli(rawNumber) {
 }
 
 /**
+ * Extracts a concise tab label (VRM or Postcode) for the visp-client tab bar,
+ * falling back to the full Opportunity name when neither is present.
+ */
+function buildOpportunityTabLabel(oppAttr) {
+    // 1. Explicit vehicle registration field if populated
+    if (oppAttr.vehicle_reg_c && String(oppAttr.vehicle_reg_c).trim().toUpperCase() !== 'UNKNOWN') {
+        return String(oppAttr.vehicle_reg_c).trim().toUpperCase();
+    }
+
+    // 2. Trailing parenthetical identifier from Acturis-style names e.g. "Stowe - Private Car (B21SUP)"
+    const name = String(oppAttr.name || '').trim();
+    const parenMatch = name.match(/\(([^)]+)\)\s*$/);
+    if (parenMatch && parenMatch[1]) {
+        const extracted = parenMatch[1].trim();
+        if (extracted.toLowerCase() !== 'vehicle' && extracted.toLowerCase() !== 'unknown') {
+            return extracted.toUpperCase();
+        }
+    }
+
+    // 3. Explicit postcode field if populated (for household/property policies)
+    if (oppAttr.postcode_c && String(oppAttr.postcode_c).trim()) {
+        return String(oppAttr.postcode_c).trim().toUpperCase();
+    }
+
+    // 4. Fallback to full Opportunity name
+    return name || 'Policy';
+}
+
+/**
  * Retrieve client details by CLI (Caller ID) from client_cli index
  */
 async function getClientByCli(rawCli) {
@@ -111,7 +140,7 @@ async function syncClientsFromSuiteCRM() {
         oppsByClientId.get(accId).push({
             id: opp.id,
             type: (oppAttr.policy_type_c || oppAttr.opportunity_type || 'business').toLowerCase(),
-            tab_label: oppAttr.name || 'Policy',
+            tab_label: buildOpportunityTabLabel(oppAttr),
             tab_tooltip: oppAttr.description || oppAttr.name || '',
             status: oppAttr.sales_stage || 'active',
             product: oppAttr.product_c || null,

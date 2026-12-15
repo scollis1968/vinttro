@@ -1,6 +1,7 @@
 // vinttro-api/mappers/acturisRiskMapper.js
 const BaseMapper = require('./baseMapper');
 
+
 class ActurisRiskMapper extends BaseMapper {
     /**
      * Compiles an array of unpivoted EAV rows for a single Version Ref
@@ -156,6 +157,31 @@ class ActurisRiskMapper extends BaseMapper {
     /**
      * Builds attributes formatted for SuiteCRM Opportunities module
      */
+    mapProductType(productTarget, vehicleCount = 1) {
+        const lower = (productTarget || '').toLowerCase().trim();
+
+        if (lower.includes('multi') || (lower.includes('car') && vehicleCount > 1)) {
+            return 'ins_multi_car';
+        }
+        if (lower.includes('car') || lower.includes('motor') || lower.includes('vehicle') || lower.includes('bike') || lower.includes('motorcycle')) {
+            return 'ins_motor';
+        }
+        if (lower.includes('home') || lower.includes('house') || lower.includes('property') || lower.includes('buildings')) {
+            return 'ins_home';
+        }
+        if (lower.includes('storage')) {
+            return 'storage';
+        }
+        if (lower.includes('repair') || lower.includes('maint')) {
+            return 'repairs';
+        }
+        if (lower.includes('commercial') || lower.includes('business') || lower.includes('liability') || lower.includes('fleet')) {
+            return 'business';
+        }
+
+        return 'ins_motor';
+    }
+    
     mapOpportunityAttributes(opp) {
         const client = opp.client || {};
         const vehicles = opp.vehicles || [];
@@ -197,14 +223,16 @@ class ActurisRiskMapper extends BaseMapper {
         });
 
         return {
-            name: oppName,
-            opportunity_type: opp.business_event === 'New Business' ? 'New Business' : 'Existing Business',
-            sales_stage: this.mapSalesStage(opp.policy_status),
-            date_closed: closeDate,
-            amount: opp.financials['Basic Premium'] || opp.financials['Part Annual Premium'] || 0.00,
-            description: notes.join('\n')
-        };
-    }
+                name: oppName,
+                acturis_version_ref_c: opp.version_ref,
+                product_c: this.mapProductType(opp.product_target, vehicles.length),
+                opportunity_type: opp.business_event === 'New Business' ? 'New Business' : 'Existing Business',
+                sales_stage: this.mapSalesStage(opp.policy_status),
+                date_closed: closeDate,
+                amount: opp.financials['Basic Premium'] || opp.financials['Part Annual Premium'] || 0.00,
+                description: notes.join('\n')
+            };
+        }
 
     mapSalesStage(status) {
         const s = (status || '').toLowerCase();

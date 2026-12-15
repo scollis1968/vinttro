@@ -88,6 +88,12 @@ $dictionary['Contact']['fields']['is_driver_c']['labelValue']='is driver';
 
  
 
+ // created: 2026-12-15 01:42:03
+$dictionary['Contact']['fields']['acturis_contact_ref_c']['inline_edit']='1';
+$dictionary['Contact']['fields']['acturis_contact_ref_c']['labelValue']='acturis contact ref';
+
+ 
+
  // created: 2026-11-24 03:36:23
 $dictionary['Contact']['fields']['known_client_verified_c']['inline_edit']='1';
 $dictionary['Contact']['fields']['known_client_verified_c']['labelValue']='known client verified';

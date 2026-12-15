@@ -537,11 +537,167 @@ async function getRecordById(moduleName, id) {
     return await response.json();
 }
 
+/**
+ * Lookup Contact by Acturis Contact Ref (acturis_contact_ref_c)
+ */
+async function findContactByRef(contactRef) {
+    if (!contactRef) return null;
+
+    const token = await getAccessToken();
+    const cleanRef = encodeURIComponent(String(contactRef).trim());
+    const apiUrl = `${SUITECRM_URL}/V8/module/Contacts?filter[acturis_contact_ref_c][eq]=${cleanRef}&page[size]=1`;
+
+    const response = await fetch(apiUrl, {
+        method: 'GET',
+        headers: {
+            'Authorization': `Bearer ${token}`,
+            'Accept': 'application/vnd.api+json'
+        }
+    });
+
+    if (!response.ok) {
+        const errText = await response.text();
+        throw new Error(`SuiteCRM Contact ref lookup failed (${response.status}): ${errText}`);
+    }
+
+    const data = await response.json();
+    return data.data?.[0]?.id || null;
+}
+
+/**
+ * Fallback lookup for Contact by exact First Name + Last Name
+ */
+async function findContactByName(firstName, lastName) {
+    if (!firstName || !lastName) return null;
+
+    const token = await getAccessToken();
+    const cleanFirst = encodeURIComponent(firstName.trim());
+    const cleanLast = encodeURIComponent(lastName.trim());
+    const apiUrl = `${SUITECRM_URL}/V8/module/Contacts?filter[first_name][eq]=${cleanFirst}&filter[last_name][eq]=${cleanLast}&page[size]=1`;
+
+    const response = await fetch(apiUrl, {
+        method: 'GET',
+        headers: {
+            'Authorization': `Bearer ${token}`,
+            'Accept': 'application/vnd.api+json'
+        }
+    });
+
+    if (!response.ok) return null;
+    const data = await response.json();
+    return data.data?.[0]?.id || null;
+}
+
+/**
+ * Lookup Opportunity by Acturis Version Ref (acturis_version_ref_c)
+ */
+async function findOpportunityByRef(versionRef) {
+    if (!versionRef) return null;
+
+    const token = await getAccessToken();
+    const rawRef = String(versionRef).replace(/^OPP-/i, '').trim();
+    const cleanRef = encodeURIComponent(rawRef);
+    const apiUrl = `${SUITECRM_URL}/V8/module/Opportunities?filter[acturis_version_ref_c][eq]=${cleanRef}&page[size]=1`;
+
+    const response = await fetch(apiUrl, {
+        method: 'GET',
+        headers: {
+            'Authorization': `Bearer ${token}`,
+            'Accept': 'application/vnd.api+json'
+        }
+    });
+
+    if (!response.ok) {
+        const errText = await response.text();
+        throw new Error(`SuiteCRM Opportunity lookup failed (${response.status}): ${errText}`);
+    }
+
+    const data = await response.json();
+    return data.data?.[0]?.id || null;
+}
+
+/**
+ * Find an Account by exact name or create a new Private Client / Commercial Account
+ */
+async function findOrCreateAccount(accountName, attributes = {}) {
+    if (!accountName) return null;
+
+    const token = await getAccessToken();
+    const cleanName = encodeURIComponent(accountName.trim());
+    const apiUrl = `${SUITECRM_URL}/V8/module/Accounts?filter[name][eq]=${cleanName}&page[size]=1`;
+
+    const response = await fetch(apiUrl, {
+        method: 'GET',
+        headers: {
+            'Authorization': `Bearer ${token}`,
+            'Accept': 'application/vnd.api+json'
+        }
+    });
+
+    if (response.ok) {
+        const data = await response.json();
+        if (data.data?.[0]?.id) {
+            return data.data[0].id;
+        }
+    }
+
+    const created = await createRecord('Accounts', {
+        name: accountName.trim(),
+        account_type: 'Private Client',
+        ...attributes
+    });
+
+    return created?.data?.id || null;
+}
+
+/**
+ * Link two existing records via SuiteCRM V8 relationships endpoint
+ */
+async function linkRelationship(sourceModule, sourceId, linkName, targetId) {
+    if (!sourceModule || !sourceId || !linkName || !targetId) return false;
+
+    const token = await getAccessToken();
+    const relUrl = `${SUITECRM_URL}/V8/module/${sourceModule}/${sourceId}/relationships/${linkName}`;
+
+    const targetType = linkName === 'contacts' ? 'Contacts'
+        : linkName === 'accounts' ? 'Accounts'
+        : linkName === 'opportunities' ? 'Opportunities'
+        : linkName;
+
+    const response = await fetch(relUrl, {
+        method: 'POST',
+        headers: {
+            'Authorization': `Bearer ${token}`,
+            'Content-Type': 'application/vnd.api+json',
+            'Accept': 'application/vnd.api+json'
+        },
+        body: JSON.stringify({
+            data: {
+                type: targetType,
+                id: targetId
+            }
+        })
+    });
+
+    if (!response.ok) {
+        const errText = await response.text();
+        console.warn(`[SuiteCRM V8 Warning] Link ${sourceModule}/${sourceId} -> ${linkName}/${targetId} failed (${response.status}): ${errText}`);
+        return false;
+    }
+
+    return true;
+}
+
 module.exports = {
     getAccessToken,
     createRecord,
     updateRecord,
     findContactByEmail,
+    findContactByRef,
+    findContactByName,
+    findOpportunityByRef,
+    findOrCreateAccount,
+    linkRelationship,
     saveCallRecord,
     fetchContactsBatch,
     getAllContacts,
@@ -556,4 +712,4 @@ module.exports = {
     getContactAccountLinks,
     getModuleRecords,
     getRecordById
-};      
+};

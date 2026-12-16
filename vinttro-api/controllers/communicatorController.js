@@ -843,15 +843,32 @@ exports.acceptCallWebRTC = async (req, res) => {
 };
 // Add to exports in communicatorController.js
 
-exports.syncSuiteCRMClients = async (req, res) => {
-    try {
-        // Trigger background sync or wait for result
-        const result = await clientCacheService.syncClientsFromSuiteCRM();
-        return res.status(200).json({ success: true, ...result });
-    } catch (error) {
-        console.error('[SuiteCRM Client Sync Controller Error]:', error);
-        return res.status(500).json({ error: 'Failed to sync clients from SuiteCRM', details: error.message });
+let isSuiteCRMSyncRunning = false;
+
+exports.syncSuiteCRMClients = (req, res) => {
+    if (isSuiteCRMSyncRunning) {
+        return res.status(409).json({
+            success: false,
+            status: 'in_progress',
+            message: 'SuiteCRM client cache sync is already running in the background.'
+        });
     }
+
+    isSuiteCRMSyncRunning = true;
+
+    res.status(202).json({
+        success: true,
+        status: 'started',
+        message: 'SuiteCRM client cache sync started in the background.'
+    });
+
+    clientCacheService.syncClientsFromSuiteCRM()
+        .catch((error) => {
+            console.error('[SuiteCRM Client Sync Background Error]:', error);
+        })
+        .finally(() => {
+            isSuiteCRMSyncRunning = false;
+        });
 };
 
 exports.updateCallContact = async (req, res) => {

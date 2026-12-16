@@ -32,9 +32,13 @@ router.post('/recording-event', controller.handleRecordingEvent);
 router.post('/status-callback', controller.handleStatusCallback);
 router.post('/accept-probe', controller.handleAcceptProbe);
 router.post('/accept-webrtc', controller.acceptCallWebRTC);
-router.post('/clients/sync-suitecrm', controller.syncSuiteCRMClients);
 router.post('/update-call-contact', controller.updateCallContact);
 router.post('/crm-unknown-caller', unknownCallerController.handleUnknownCaller);
+
+router.post('/clients/sync-suitecrm', controller.syncSuiteCRMClients);
+router.post('/clients/sync-suitecrm', controller.syncSuiteCRMClients);
+router.get('/clients/sync-suitecrm/status', controller.getSyncSuiteCRMStatus);
+
 
 router.get('/events', controller.getEvents);
 router.get('/events/:module/:id', controller.getEventDetails);

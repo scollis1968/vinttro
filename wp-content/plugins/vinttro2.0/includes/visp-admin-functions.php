@@ -40,7 +40,6 @@ function visp_is_uat_environment( string $api_base_url ): bool {
     return str_contains( $host, 'uat' ) || str_contains( $api, 'uat' );
 }
 
-
 /**
  * Grant the custom SyncCRM capability to administrators.
  * Safe to run from a main plugin activation hook or admin_init fallback.
@@ -92,7 +91,7 @@ add_action( 'admin_menu', function (): void {
         'SyncCRM',
         VISP_CRM_CAPABILITY,
         'visp-sync-crm',
-        'vinttro_render_sync_crm_page'
+        'visp_render_sync_crm_page'
     );
 }, 20 );
 
@@ -246,6 +245,93 @@ function vinttro_render_acturis_import_page(): void {
 }
 
 /**
+ * Format an ISO-8601 timestamp into WordPress's configured local date & time.
+ */
+function visp_format_sync_timestamp( ?string $iso_timestamp ): string {
+    if ( empty( $iso_timestamp ) ) {
+        return wp_date( 'j M Y, H:i:s' );
+    }
+    $unix = strtotime( $iso_timestamp );
+    if ( false === $unix ) {
+        return (string) $iso_timestamp;
+    }
+    return wp_date( 'j M Y, H:i:s', $unix );
+}
+
+/**
+ * AJAX handler: Proxies GET /api/communicator/clients/sync-suitecrm/status from vinttro-api
+ * and caches the completed/failed summary state in visp_last_suitecrm_sync_result.
+ */
+add_action( 'wp_ajax_visp_check_sync_status', function (): void {
+    if ( ! current_user_can( VISP_CRM_CAPABILITY ) && ! current_user_can( 'manage_options' ) ) {
+        wp_send_json_error( array( 'message' => 'Unauthorized' ), 403 );
+    }
+
+    check_ajax_referer( 'visp_sync_status_nonce', 'nonce' );
+
+    $base_url = vinttro_get_api_base_url();
+    $endpoint = $base_url . '/api/communicator/clients/sync-suitecrm/status';
+    $is_uat   = visp_is_uat_environment( $base_url );
+
+    $headers = array( 'Accept' => 'application/json' );
+    $token   = visp_get_suitecrm_sync_auth_token();
+    if ( '' !== $token ) {
+        $headers['Authorization'] = 'Bearer ' . $token;
+    }
+
+    $response = wp_remote_get( $endpoint, array(
+        'timeout'   => 15,
+        'headers'   => $headers,
+        'sslverify' => (bool) apply_filters( 'visp_suitecrm_sync_sslverify', true, $is_uat ),
+    ) );
+
+    if ( is_wp_error( $response ) ) {
+        wp_send_json_error( array( 'message' => $response->get_error_message() ), 502 );
+    }
+
+    $code = (int) wp_remote_retrieve_response_code( $response );
+    $body = json_decode( (string) wp_remote_retrieve_body( $response ), true );
+
+    if ( $code < 200 || $code >= 300 || ! is_array( $body ) ) {
+        wp_send_json_error( array( 'message' => "Unexpected status response ({$code})" ), 502 );
+    }
+
+    $status = (string) ( $body['status'] ?? '' );
+
+    if ( 'completed' === $status && ! empty( $body['result'] ) && is_array( $body['result'] ) ) {
+        $finished_iso = (string) ( $body['finished_at'] ?? gmdate( 'c' ) );
+        $formatted_dt = visp_format_sync_timestamp( $finished_iso );
+        $summary      = array_merge(
+            $body['result'],
+            array(
+                'sync_status'    => 'completed',
+                'finished_at'    => $finished_iso,
+                'formatted_time' => $formatted_dt,
+                'status_message' => 'SuiteCRM full resync completed successfully.',
+            )
+        );
+        set_transient( 'visp_last_suitecrm_sync_result', $summary, 7 * DAY_IN_SECONDS );
+        $body['formatted_time'] = $formatted_dt;
+    } elseif ( 'failed' === $status ) {
+        $existing     = get_transient( 'visp_last_suitecrm_sync_result' );
+        $base_summary = is_array( $existing ) ? $existing : array();
+        $finished_iso = (string) ( $body['finished_at'] ?? gmdate( 'c' ) );
+        $formatted_dt = visp_format_sync_timestamp( $finished_iso );
+        $err_msg      = (string) ( $body['error'] ?? 'Unknown sync error' );
+
+        $base_summary['sync_status']    = 'failed';
+        $base_summary['finished_at']    = $finished_iso;
+        $base_summary['formatted_time'] = $formatted_dt;
+        $base_summary['status_message'] = 'SuiteCRM sync failed: ' . $err_msg;
+
+        set_transient( 'visp_last_suitecrm_sync_result', $base_summary, 7 * DAY_IN_SECONDS );
+        $body['formatted_time'] = $formatted_dt;
+    }
+
+    wp_send_json_success( $body );
+} );
+
+/**
  * Handle form submission and render the SyncCRM admin page.
  */
 function visp_render_sync_crm_page(): void {
@@ -253,169 +339,428 @@ function visp_render_sync_crm_page(): void {
         wp_die( esc_html__( 'You do not have permission to run SyncCRM.', 'vinttro' ) );
     }
 
-    $notice = null;
+    $trigger_error   = null;
+    $just_triggered  = false;
 
     if ( isset( $_POST['visp_trigger_sync_crm'] ) ) {
         check_admin_referer( 'visp_sync_crm_action', 'visp_sync_crm_nonce' );
 
         if ( false !== get_transient( VISP_CRM_LOCK_KEY ) ) {
-            $notice = array(
-                'type'    => 'warning',
-                'message' => 'A SuiteCRM sync is already in progress. Please wait for it to finish before starting another.',
-            );
+            $trigger_error = 'A SuiteCRM sync is already in progress. Please wait for it to finish before starting another.';
         } else {
             set_transient( VISP_CRM_LOCK_KEY, time(), 10 * MINUTE_IN_SECONDS );
 
             try {
-                $result = visp_run_suitecrm_full_sync();
-
-                $notice = array(
-                    'type'    => 'success',
-                    'message' => is_string( $result ) && '' !== $result
-                        ? $result
-                        : 'SuiteCRM full resync completed.',
-                );
+                visp_run_suitecrm_full_sync();
+                $just_triggered = true;
             } catch ( Throwable $e ) {
-                $notice = array(
-                    'type'    => 'error',
-                    'message' => 'SuiteCRM sync failed: ' . $e->getMessage(),
-                );
+                $trigger_error  = 'SuiteCRM sync failed: ' . $e->getMessage();
+                $existing       = get_transient( 'visp_last_suitecrm_sync_result' );
+                $base_summary   = is_array( $existing ) ? $existing : array();
+                $base_summary['sync_status']    = 'failed';
+                $base_summary['formatted_time'] = visp_format_sync_timestamp( gmdate( 'c' ) );
+                $base_summary['status_message'] = $trigger_error;
+                set_transient( 'visp_last_suitecrm_sync_result', $base_summary, 7 * DAY_IN_SECONDS );
             } finally {
                 delete_transient( VISP_CRM_LOCK_KEY );
             }
         }
     }
 
-    $is_locked = false !== get_transient( VISP_CRM_LOCK_KEY );
-    $last_sync = get_transient( 'visp_last_suitecrm_sync_result' );
+    $is_locked        = false !== get_transient( VISP_CRM_LOCK_KEY );
+    $last_sync        = get_transient( 'visp_last_suitecrm_sync_result' );
+    $last_sync        = is_array( $last_sync ) ? $last_sync : array();
+    $sync_in_progress = $is_locked || $just_triggered;
+    $status_nonce     = wp_create_nonce( 'visp_sync_status_nonce' );
+
+    $initial_status = $sync_in_progress
+        ? 'running'
+        : ( (string) ( $last_sync['sync_status'] ?? ( ! empty( $last_sync ) ? 'completed' : 'idle' ) ) );
+
+    $initial_message = match ( $initial_status ) {
+        'running'   => 'SuiteCRM sync is running in the background...',
+        'completed' => (string) ( $last_sync['status_message'] ?? 'SuiteCRM full resync completed successfully.' ),
+        'failed'    => (string) ( $last_sync['status_message'] ?? $trigger_error ?? 'Last SuiteCRM sync encountered an error.' ),
+        default     => 'No sync recorded yet. Click "Run" to index SuiteCRM records.',
+    };
+
+    $initial_time = ! empty( $last_sync['formatted_time'] )
+        ? (string) $last_sync['formatted_time']
+        : '';
     ?>
     <style>
         .visp-sync-card {
-            max-width: 680px;
-            background: #fff;
-            border: 1px solid #dcdcde;
+            background: #ffffff;
+            border: 1px solid #ccd0d4;
+            border-radius: 8px;
+            padding: 24px;
+            max-width: 800px;
+            margin-top: 20px;
+            box-shadow: 0 2px 4px rgba(0, 0, 0, 0.05);
+        }
+        .visp-sync-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 16px;
+            padding-bottom: 18px;
+            border-bottom: 1px solid #f1f5f9;
+        }
+        .visp-sync-header h2 {
+            margin: 0 0 4px;
+            font-size: 1.15rem;
+            color: #0f172a;
+        }
+        .visp-sync-header p {
+            margin: 0;
+            color: #475569;
+            font-size: 0.9rem;
+        }
+        .visp-btn-emerald {
+            background: #10b981 !important;
+            border-color: #059669 !important;
+            color: #ffffff !important;
+            font-weight: 600 !important;
+            padding: 6px 18px !important;
+            height: auto !important;
+            border-radius: 6px !important;
+            box-shadow: 0 1px 2px rgba(16, 185, 129, 0.25) !important;
+            transition: background 0.15s ease-in-out !important;
+        }
+        .visp-btn-emerald:hover:not(:disabled) {
+            background: #059669 !important;
+        }
+        .visp-btn-emerald:disabled {
+            opacity: 0.65 !important;
+            cursor: not-allowed !important;
+        }
+        .visp-summary-section {
+            margin-top: 20px;
+        }
+        .visp-summary-top {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            margin-bottom: 12px;
+        }
+        .visp-summary-title {
+            margin: 0;
+            font-size: 1rem;
+            font-weight: 600;
+            color: #0f172a;
+        }
+        .visp-summary-timestamp {
+            font-size: 0.82rem;
+            color: #64748b;
+        }
+        .visp-status-banner {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            padding: 11px 14px;
             border-radius: 6px;
-            padding: 20px 24px;
-            margin: 16px 0 24px;
-            box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+            border: 1px solid #e2e8f0;
+            background: #f8fafc;
+            color: #334155;
+            font-size: 0.9rem;
+            margin-bottom: 16px;
         }
-        .visp-sync-notice {
-            padding: 12px 16px;
-            border-left: 4px solid #2271b1;
-            background: #f6f7f7;
-            margin: 12px 0 18px;
-            border-radius: 3px;
+        .visp-status-banner--completed {
+            border-color: #a7f3d0;
+            background: #f0fdf4;
+            color: #065f46;
         }
-        .visp-sync-notice--success {
-            border-left-color: #00a32a;
-            background: #edfaef;
+        .visp-status-banner--running {
+            border-color: #fde68a;
+            background: #fffbeb;
+            color: #92400e;
         }
-        .visp-sync-notice--error {
-            border-left-color: #d63638;
-            background: #fcf0f1;
+        .visp-status-banner--failed {
+            border-color: #fecaca;
+            background: #fef2f2;
+            color: #991b1b;
         }
-        .visp-sync-notice--warning {
-            border-left-color: #dba617;
-            background: #fcf9e8;
+        .visp-status-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 2px 9px;
+            border-radius: 999px;
+            font-size: 0.75rem;
+            font-weight: 700;
+            text-transform: uppercase;
+            letter-spacing: 0.03em;
+            background: #e2e8f0;
+            color: #334155;
+            flex-shrink: 0;
+        }
+        .visp-status-banner--completed .visp-status-pill {
+            background: #dcfce7;
+            color: #047857;
+        }
+        .visp-status-banner--running .visp-status-pill {
+            background: #fef3c7;
+            color: #b45309;
+        }
+        .visp-status-banner--failed .visp-status-pill {
+            background: #fee2e2;
+            color: #b91c1c;
+        }
+        .visp-spinner {
+            width: 11px;
+            height: 11px;
+            border: 2px solid currentColor;
+            border-right-color: transparent;
+            border-radius: 50%;
+            display: inline-block;
+            animation: vispSpin 0.75s linear infinite;
+        }
+        @keyframes vispSpin {
+            to { transform: rotate(360deg); }
         }
         .visp-sync-grid {
             display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+            grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
             gap: 12px;
-            margin: 14px 0 18px;
+            margin-bottom: 14px;
         }
         .visp-stat-box {
-            border: 1px solid #e5e7eb;
+            border: 1px solid #e2e8f0;
             border-radius: 6px;
             padding: 12px 14px;
-            background: #fafafa;
+            background: #f8fafc;
         }
         .visp-stat-label {
             display: block;
-            font-size: 12px;
-            color: #50575e;
+            font-size: 0.78rem;
+            color: #64748b;
             margin-bottom: 4px;
         }
         .visp-stat-value {
-            font-size: 20px;
-            font-weight: 600;
-            color: #1d2327;
-            word-break: break-word;
+            font-size: 1.3rem;
+            font-weight: 700;
+            color: #0f172a;
         }
         .visp-sync-meta {
-            font-size: 13px;
-            color: #50575e;
-            margin-bottom: 16px;
+            display: flex;
+            flex-wrap: wrap;
+            gap: 16px;
+            font-size: 0.82rem;
+            color: #64748b;
+            padding-top: 10px;
+            border-top: 1px solid #f1f5f9;
         }
     </style>
 
-    <div class="wrap visp-sync-card">
+    <div class="wrap">
         <h1>SyncCRM</h1>
-        <p>Trigger a full resync between WordPress/Visp and SuiteCRM during UAT testing or after record changes.</p>
+        <p>Synchronize Accounts, Contacts, Phone Numbers, and Opportunities from SuiteCRM into the Vinttro Redis cache.</p>
 
-        <?php if ( null !== $notice ) : ?>
-            <div class="visp-sync-notice visp-sync-notice--<?php echo esc_attr( $notice['type'] ); ?>">
-                <p style="margin: 0;"><?php echo esc_html( $notice['message'] ); ?></p>
-            </div>
-        <?php endif; ?>
+        <div class="visp-sync-card">
+            <div class="visp-sync-header">
+                <div>
+                    <h2>SuiteCRM Cache Synchronization</h2>
+                    <p>Trigger a full resync between WordPress/Visp and SuiteCRM.</p>
+                </div>
 
-        <?php if ( $is_locked ) : ?>
-            <div class="visp-sync-notice visp-sync-notice--warning">
-                <p style="margin: 0;">A sync lock is currently active.</p>
-            </div>
-        <?php endif; ?>
+                <form method="post" style="margin: 0;">
+                    <?php wp_nonce_field( 'visp_sync_crm_action', 'visp_sync_crm_nonce' ); ?>
+                    <button
+                        type="submit"
+                        name="visp_trigger_sync_crm"
+                        id="visp_trigger_sync_crm"
+                        value="1"
+                        title="Run a full sync from SuiteCRM"
+                        class="button visp-btn-emerald"
+                        <?php disabled( $sync_in_progress ); ?>
+                    >
+                        <?php echo $sync_in_progress ? 'Syncing...' : 'Run'; ?>
+                    </button>
+                </form>            </div>
 
-        <form method="post" style="margin-bottom: 18px;">
-            <?php wp_nonce_field( 'visp_sync_crm_action', 'visp_sync_crm_nonce' ); ?>
-            <?php
-            submit_button(
-                'Run Full SuiteCRM Resync',
-                'primary',
-                'visp_trigger_sync_crm',
-                false,
-                $is_locked ? array( 'disabled' => 'disabled' ) : array()
-            );
-            ?>
-        </form>
+            <div class="visp-summary-section">
+                <div class="visp-summary-top">
+                    <h3 class="visp-summary-title">Last Sync Summary</h3>
+                    <span class="visp-summary-timestamp" id="visp-sync-timestamp">
+                        <?php echo '' !== $initial_time ? 'Last updated: ' . esc_html( $initial_time ) : ''; ?>
+                    </span>
+                </div>
 
-        <?php if ( is_array( $last_sync ) ) : ?>
-            <hr style="border: 0; border-top: 1px solid #e5e7eb; margin: 18px 0;">
-            <h2 style="margin-top: 0;">Last Sync Summary</h2>
+                <div id="visp-sync-status-banner" class="visp-status-banner visp-status-banner--<?php echo esc_attr( $initial_status ); ?>">
+                    <span class="visp-status-pill" id="visp-sync-status-pill">
+                        <?php if ( 'running' === $initial_status ) : ?>
+                            <span class="visp-spinner"></span> Running
+                        <?php elseif ( 'completed' === $initial_status ) : ?>
+                            Completed
+                        <?php elseif ( 'failed' === $initial_status ) : ?>
+                            Failed
+                        <?php else : ?>
+                            Ready
+                        <?php endif; ?>
+                    </span>
+                    <span id="visp-sync-status-message"><?php echo esc_html( $initial_message ); ?></span>
+                </div>
 
-            <div class="visp-sync-grid">
-                <?php
-                $stats = array(
-                    'Accounts'               => $last_sync['total_accounts'] ?? null,
-                    'Contacts'               => $last_sync['total_contacts'] ?? null,
-                    'Opportunities'          => $last_sync['total_opportunities'] ?? null,
-                    'Indexed Phone Numbers'  => $last_sync['indexed_phone_numbers'] ?? null,
-                    'Indexed Client Summary' => $last_sync['indexed_client_summaries'] ?? null,
-                );
-                foreach ( $stats as $label => $val ) :
-                    if ( null !== $val && '' !== $val ) :
-                        ?>
+                <div
+                    id="visp-sync-stats-wrapper"
+                    style="<?php echo isset( $last_sync['total_accounts'] ) ? '' : 'display: none;'; ?>"
+                >
+                    <div class="visp-sync-grid">
                         <div class="visp-stat-box">
-                            <span class="visp-stat-label"><?php echo esc_html( $label ); ?></span>
-                            <span class="visp-stat-value"><?php echo esc_html( (string) $val ); ?></span>
+                            <span class="visp-stat-label">Accounts</span>
+                            <span class="visp-stat-value" id="visp-stat-accounts"><?php echo esc_html( (string) ( $last_sync['total_accounts'] ?? '0' ) ); ?></span>
                         </div>
-                        <?php
-                    endif;
-                endforeach;
-                ?>
-            </div>
+                        <div class="visp-stat-box">
+                            <span class="visp-stat-label">Contacts</span>
+                            <span class="visp-stat-value" id="visp-stat-contacts"><?php echo esc_html( (string) ( $last_sync['total_contacts'] ?? '0' ) ); ?></span>
+                        </div>
+                        <div class="visp-stat-box">
+                            <span class="visp-stat-label">Opportunities</span>
+                            <span class="visp-stat-value" id="visp-stat-opportunities"><?php echo esc_html( (string) ( $last_sync['total_opportunities'] ?? '0' ) ); ?></span>
+                        </div>
+                        <div class="visp-stat-box">
+                            <span class="visp-stat-label">Indexed Phone Numbers</span>
+                            <span class="visp-stat-value" id="visp-stat-phones"><?php echo esc_html( (string) ( $last_sync['indexed_phone_numbers'] ?? '0' ) ); ?></span>
+                        </div>
+                        <div class="visp-stat-box">
+                            <span class="visp-stat-label">Indexed Client Summary</span>
+                            <span class="visp-stat-value" id="visp-stat-summaries"><?php echo esc_html( (string) ( $last_sync['indexed_client_summaries'] ?? '0' ) ); ?></span>
+                        </div>
+                    </div>
 
-            <div class="visp-sync-meta">
-                <?php if ( ! empty( $last_sync['active_version'] ) ) : ?>
-                    <span><strong>Version:</strong> <code><?php echo esc_html( (string) $last_sync['active_version'] ); ?></code></span>
-                <?php endif; ?>
-                <?php if ( isset( $last_sync['duration_seconds'] ) ) : ?>
-                    <span style="margin-left: 14px;"><strong>Duration:</strong> <?php echo esc_html( (string) round( (float) $last_sync['duration_seconds'], 2 ) ); ?>s</span>
-                <?php endif; ?>
+                    <div class="visp-sync-meta">
+                        <span><strong>Dataset Version:</strong> <code id="visp-stat-version"><?php echo esc_html( (string) ( $last_sync['active_version'] ?? '—' ) ); ?></code></span>
+                        <span><strong>Duration:</strong> <span id="visp-stat-duration"><?php echo isset( $last_sync['duration_seconds'] ) ? esc_html( (string) round( (float) $last_sync['duration_seconds'], 2 ) . 's' ) : '—'; ?></span></span>
+                    </div>
+                </div>
             </div>
-        <?php endif; ?>
+        </div>
     </div>
+
+    <script>
+    (function () {
+        const ajaxUrl      = <?php echo wp_json_encode( admin_url( 'admin-ajax.php' ) ); ?>;
+        const nonce        = <?php echo wp_json_encode( $status_nonce ); ?>;
+        const btnEl        = document.getElementById('visp_trigger_sync_crm');
+        const bannerEl     = document.getElementById('visp-sync-status-banner');
+        const pillEl       = document.getElementById('visp-sync-status-pill');
+        const msgEl        = document.getElementById('visp-sync-status-message');
+        const timeEl       = document.getElementById('visp-sync-timestamp');
+        const statsWrapEl  = document.getElementById('visp-sync-stats-wrapper');
+
+        let justTriggered = <?php echo $just_triggered ? 'true' : 'false'; ?>;
+        let sawRunning    = <?php echo $is_locked ? 'true' : 'false'; ?>;
+        let pollTimer     = null;
+
+        // Strip POST state from browser history without breaking front-end /visp/sync-crm/ routes
+        if (window.history && window.history.replaceState && justTriggered) {
+            const isAdminPage = window.location.pathname.includes('/wp-admin/');
+            const cleanUrl = isAdminPage
+                ? window.location.pathname + '?page=visp-sync-crm'
+                : window.location.pathname;
+            window.history.replaceState({}, document.title, cleanUrl);
+        }
+
+        function renderState(status, message, timestampText, result) {
+            if (bannerEl) {
+                bannerEl.className = `visp-status-banner visp-status-banner--${status}`;
+            }
+            if (pillEl) {
+                if (status === 'running') {
+                    pillEl.innerHTML = '<span class="visp-spinner"></span> Running';
+                } else if (status === 'completed') {
+                    pillEl.textContent = 'Completed';
+                } else if (status === 'failed') {
+                    pillEl.textContent = 'Failed';
+                } else {
+                    pillEl.textContent = 'Ready';
+                }
+            }
+            if (msgEl && message) {
+                msgEl.textContent = message;
+            }
+            if (timeEl && timestampText) {
+                timeEl.textContent = `Last updated: ${timestampText}`;
+            }
+            if (btnEl) {
+                btnEl.disabled = (status === 'running');
+                btnEl.textContent = (status === 'running') ? 'Syncing...' : 'Run';
+            }
+            if (result && typeof result === 'object' && statsWrapEl) {
+                statsWrapEl.style.display = '';
+                const setVal = (id, val) => {
+                    const el = document.getElementById(id);
+                    if (el && val !== undefined && val !== null) el.textContent = val;
+                };
+                setVal('visp-stat-accounts', result.total_accounts);
+                setVal('visp-stat-contacts', result.total_contacts);
+                setVal('visp-stat-opportunities', result.total_opportunities);
+                setVal('visp-stat-phones', result.indexed_phone_numbers);
+                setVal('visp-stat-summaries', result.indexed_client_summaries);
+                setVal('visp-stat-version', result.active_version || '—');
+                setVal('visp-stat-duration', result.duration_seconds !== undefined ? `${Number(result.duration_seconds).toFixed(2)}s` : '—');
+            }
+        }
+
+        async function checkSyncStatus() {
+            try {
+                const url = `${ajaxUrl}?action=visp_check_sync_status&nonce=${encodeURIComponent(nonce)}`;
+                const res = await fetch(url, { credentials: 'same-origin' });
+                const json = await res.json();
+                if (!json.success || !json.data) return;
+
+                const payload = json.data;
+
+                if (payload.status === 'running') {
+                    sawRunning = true;
+                    renderState('running', 'SuiteCRM sync is running in the background...', null, null);
+                    if (!pollTimer) {
+                        pollTimer = setInterval(checkSyncStatus, 2000);
+                    }
+                } else if (payload.status === 'completed' && (sawRunning || justTriggered)) {
+                    if (pollTimer) clearInterval(pollTimer);
+                    pollTimer = null;
+                    sawRunning = false;
+                    justTriggered = false;
+                    const r = payload.result || {};
+                    renderState(
+                        'completed',
+                        'SuiteCRM full resync completed successfully.',
+                        payload.formatted_time || new Date().toLocaleString(),
+                        r
+                    );
+                } else if (payload.status === 'failed' && (sawRunning || justTriggered)) {
+                    if (pollTimer) clearInterval(pollTimer);
+                    pollTimer = null;
+                    sawRunning = false;
+                    justTriggered = false;
+                    renderState(
+                        'failed',
+                        `SuiteCRM sync failed: ${payload.error || 'Unknown error'}`,
+                        payload.formatted_time || new Date().toLocaleString(),
+                        null
+                    );
+                }
+            } catch (err) {
+                console.warn('[SyncCRM Status Poll]', err);
+            }
+        }
+
+        if (justTriggered || sawRunning) {
+            setTimeout(() => {
+                checkSyncStatus();
+                pollTimer = setInterval(checkSyncStatus, 2000);
+            }, 1500);
+        } else {
+            checkSyncStatus();
+        }
+    })();
+    </script>
     <?php
 }
+
 /**
  * Trigger a full SuiteCRM client sync via vinttro-api.
  *
@@ -426,7 +771,6 @@ function visp_run_suitecrm_full_sync(): string {
     $endpoint = $base_url . '/api/communicator/clients/sync-suitecrm';
     $is_uat   = visp_is_uat_environment( $base_url );
 
-    // Allow longer timeout for full sync jobs while keeping a sensible ceiling.
     $timeout = (int) apply_filters( 'visp_suitecrm_sync_timeout', $is_uat ? 120 : 60 );
     if ( $timeout < 10 ) {
         $timeout = 10;
@@ -434,14 +778,14 @@ function visp_run_suitecrm_full_sync(): string {
 
     $current_user = wp_get_current_user();
     $payload      = array(
-        'source'         => 'visp',
-        'environment'    => $is_uat ? 'uat' : wp_get_environment_type(),
-        'site_url'       => home_url(),
-        'triggered_by'   => $current_user instanceof WP_User && $current_user->exists()
+        'source'       => 'visp',
+        'environment'  => $is_uat ? 'uat' : wp_get_environment_type(),
+        'site_url'     => home_url(),
+        'triggered_by' => $current_user instanceof WP_User && $current_user->exists()
             ? $current_user->user_login
             : 'system',
-        'triggered_at'   => gmdate( 'c' ),
-        'mode'           => 'full',
+        'triggered_at' => gmdate( 'c' ),
+        'mode'         => 'full',
     );
 
     $payload = apply_filters( 'visp_suitecrm_sync_payload', $payload, $is_uat );
@@ -520,11 +864,16 @@ function visp_run_suitecrm_full_sync(): string {
         );
     }
 
-    // Support both synchronous 200 responses and asynchronous 202 queued responses.
     if ( is_array( $decoded ) ) {
         if ( isset( $decoded['success'] ) && false === (bool) $decoded['success'] ) {
             $msg = ! empty( $decoded['message'] ) ? (string) $decoded['message'] : 'API reported sync failure.';
             throw new RuntimeException( "SuiteCRM sync rejected ({$endpoint}): {$msg}" );
+        }
+
+        if ( 202 === $status_code ) {
+            return ! empty( $decoded['message'] )
+                ? (string) $decoded['message']
+                : "SuiteCRM sync queued in UAT/API via {$endpoint} (HTTP 202).";
         }
 
         if ( ! empty( $decoded['message'] ) ) {
@@ -535,6 +884,7 @@ function visp_run_suitecrm_full_sync(): string {
     if ( 202 === $status_code ) {
         return "SuiteCRM sync queued in UAT/API via {$endpoint} (HTTP 202).";
     }
-    set_transient( 'visp_last_suitecrm_sync_result', $decoded, DAY_IN_SECONDS );
+
+    set_transient( 'visp_last_suitecrm_sync_result', $decoded, 7 * DAY_IN_SECONDS );
     return "SuiteCRM full resync completed via {$endpoint} (HTTP {$status_code}).";
 }

@@ -580,6 +580,10 @@ function vinttro_render_agent_phone() {
                 socket.on('call_ended', (data) => {
                     handleTerminatedCallSocket(data);
                 });
+
+                socket.on('call_canceled', (data) => {
+                    handleTerminatedCallSocket(data);
+                });
             }
 
             // 3. Twilio WebRTC

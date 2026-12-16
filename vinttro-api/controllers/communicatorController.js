@@ -843,32 +843,79 @@ exports.acceptCallWebRTC = async (req, res) => {
 };
 // Add to exports in communicatorController.js
 
-let isSuiteCRMSyncRunning = false;
+const SYNC_STATUS_KEY = 'suitecrm:client_sync_status';
 
-exports.syncSuiteCRMClients = (req, res) => {
-    if (isSuiteCRMSyncRunning) {
-        return res.status(409).json({
-            success: false,
-            status: 'in_progress',
-            message: 'SuiteCRM client cache sync is already running in the background.'
-        });
+exports.syncSuiteCRMClients = async (req, res) => {
+    const io = req.app.get('io');
+
+    // Check Redis lock so multiple Node workers or page reloads see the active state
+    const existingRaw = await redisClient.get(SYNC_STATUS_KEY);
+    if (existingRaw) {
+        const existing = JSON.parse(existingRaw);
+        if (existing.status === 'running') {
+            return res.status(409).json({
+                success: false,
+                ...existing,
+                message: 'SuiteCRM client cache sync is already running in the background.'
+            });
+        }
     }
 
-    isSuiteCRMSyncRunning = true;
+    const startedPayload = {
+        status: 'running',
+        started_at: new Date().toISOString(),
+        finished_at: null,
+        result: null,
+        error: null
+    };
+
+    // Expire automatically after 10 minutes as a safety net
+    await redisClient.setEx(SYNC_STATUS_KEY, 600, JSON.stringify(startedPayload));
+    if (io) io.emit('suitecrm_sync_status', startedPayload);
 
     res.status(202).json({
         success: true,
-        status: 'started',
+        ...startedPayload,
         message: 'SuiteCRM client cache sync started in the background.'
     });
 
+    // Run sync in background and broadcast completion/failure
     clientCacheService.syncClientsFromSuiteCRM()
-        .catch((error) => {
-            console.error('[SuiteCRM Client Sync Background Error]:', error);
+        .then(async (result) => {
+            const completedPayload = {
+                status: 'completed',
+                started_at: startedPayload.started_at,
+                finished_at: new Date().toISOString(),
+                result,
+                error: null
+            };
+            await redisClient.setEx(SYNC_STATUS_KEY, 3600, JSON.stringify(completedPayload));
+            if (io) io.emit('suitecrm_sync_status', completedPayload);
         })
-        .finally(() => {
-            isSuiteCRMSyncRunning = false;
+        .catch(async (error) => {
+            console.error('[SuiteCRM Client Sync Background Error]:', error);
+            const failedPayload = {
+                status: 'failed',
+                started_at: startedPayload.started_at,
+                finished_at: new Date().toISOString(),
+                result: null,
+                error: error.message
+            };
+            await redisClient.setEx(SYNC_STATUS_KEY, 3600, JSON.stringify(failedPayload));
+            if (io) io.emit('suitecrm_sync_status', failedPayload);
         });
+};
+
+exports.getSyncSuiteCRMStatus = async (req, res) => {
+    try {
+        const raw = await redisClient.get(SYNC_STATUS_KEY);
+        if (!raw) {
+            return res.status(200).json({ status: 'idle' });
+        }
+        return res.status(200).json(JSON.parse(raw));
+    } catch (error) {
+        return res.status(500).json({ error: 'Failed to read sync status', details: error.message });
+    }
 };
 
 exports.updateCallContact = async (req, res) => {

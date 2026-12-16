@@ -45,3 +45,33 @@ $app->post('/vinttro/v1/submit-form', function ($request, $response) {
         ], 500);
     }
 });
+$app->get('/vinttro/v1/account-contact-links', function ($request, $response) {
+    try {
+        $db = \DBManagerFactory::getInstance();
+        $res = $db->query("SELECT account_id, contact_id FROM accounts_contacts WHERE deleted = 0");
+
+        $links = [];
+        if ($res) {
+            while ($row = $db->fetchByAssoc($res)) {
+                if (!empty($row['account_id']) && !empty($row['contact_id'])) {
+                    $links[] = [
+                        'account_id' => $row['account_id'],
+                        'contact_id' => $row['contact_id'],
+                    ];
+                }
+            }
+        }
+
+        return $response->withJson([
+            'status' => 'success',
+            'data'   => $links,
+            'meta'   => ['total' => count($links)]
+        ], 200);
+
+    } catch (\Throwable $e) {
+        return $response->withJson([
+            'status'  => 'error',
+            'message' => 'Failed to fetch account-contact links: ' . $e->getMessage()
+        ], 500);
+    }
+});

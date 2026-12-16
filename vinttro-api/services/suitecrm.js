@@ -7,52 +7,77 @@ const CLIENT_SECRET = process.env.SUITECRM_CLIENT_SECRET;
 const USERNAME = process.env.SUITECRM_USERNAME;
 const PASSWORD = process.env.SUITECRM_PASSWORD;
 
+let cachedMemoryToken = null;
+let memoryTokenExpiresAt = 0;
+let inFlightTokenPromise = null;
+
 /**
  * Fetch or retrieve cached SuiteCRM OAuth2 Access Token
+ * Deduplicates concurrent requests and caches in memory for 60s to avoid Redis/OAuth stampedes.
  */
 async function getAccessToken() {
-    const redisKey = 'suitecrm:token';
-    
-    // 1. Check Redis DB 1 cache
-    try {
-        const cachedToken = await redisClient.get(redisKey);
-        if (cachedToken) return cachedToken;
-    } catch (err) {
-        console.warn('[SuiteCRM Auth Warning] Failed to read token from Redis:', err.message);
+    const now = Date.now();
+    if (cachedMemoryToken && now < memoryTokenExpiresAt) {
+        return cachedMemoryToken;
     }
 
-    // 2. Obtain new token from SuiteCRM
-    console.log('[SuiteCRM Auth] Requesting new OAuth2 access token...');
-    
-    const tokenUrl = `${SUITECRM_URL}/access_token`;
-    const response = await fetch(tokenUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-            grant_type: 'password',
-            client_id: CLIENT_ID,
-            client_secret: CLIENT_SECRET,
-            username: USERNAME,
-            password: PASSWORD
-        })
+    if (inFlightTokenPromise) {
+        return inFlightTokenPromise;
+    }
+
+    inFlightTokenPromise = (async () => {
+        const redisKey = 'suitecrm:token';
+
+        // 1. Check Redis DB 1 cache
+        try {
+            const cachedToken = await redisClient.get(redisKey);
+            if (cachedToken) {
+                cachedMemoryToken = cachedToken;
+                memoryTokenExpiresAt = Date.now() + 60 * 1000;
+                return cachedToken;
+            }
+        } catch (err) {
+            console.warn('[SuiteCRM Auth Warning] Failed to read token from Redis:', err.message);
+        }
+
+        // 2. Obtain new token from SuiteCRM
+        console.log('[SuiteCRM Auth] Requesting new OAuth2 access token...');
+
+        const tokenUrl = `${SUITECRM_URL}/access_token`;
+        const response = await fetch(tokenUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                grant_type: 'password',
+                client_id: CLIENT_ID,
+                client_secret: CLIENT_SECRET,
+                username: USERNAME,
+                password: PASSWORD
+            })
+        });
+
+        if (!response.ok) {
+            const errorText = await response.text();
+            throw new Error(`Auth failed (HTTP ${response.status}): ${errorText}`);
+        }
+
+        const data = await response.json();
+        const token = data.access_token;
+        const expiresIn = (data.expires_in || 3600) - 300; // Cache with 5 min buffer
+
+        if (token) {
+            await redisClient.setEx(redisKey, expiresIn, token);
+            cachedMemoryToken = token;
+            memoryTokenExpiresAt = Date.now() + 60 * 1000;
+            return token;
+        }
+
+        throw new Error('No access_token returned by SuiteCRM');
+    })().finally(() => {
+        inFlightTokenPromise = null;
     });
 
-    if (!response.ok) {
-        const errorText = await response.text();
-        throw new Error(`Auth failed (HTTP ${response.status}): ${errorText}`);
-    }
-
-    const data = await response.json();
-    const token = data.access_token;
-    const expiresIn = (data.expires_in || 3600) - 300; // Cache with 5 min buffer
-
-    if (token) {
-        // Cache token in Redis DB 1
-        await redisClient.setEx(redisKey, expiresIn, token);
-        return token;
-    }
-
-    throw new Error('No access_token returned by SuiteCRM');
+    return inFlightTokenPromise;
 }
 
 /**
@@ -448,7 +473,7 @@ async function mapWithConcurrency(items, concurrency, workerFn) {
 
 /**
  * Builds a Map<contactId, Set<accountId>> covering all many-to-many Account <-> Contact links.
- * Automatically queries from whichever module has fewer records to minimize API calls.
+ * Uses the single-query /V8/custom/vinttro/v1/account-contact-links endpoint, falling back to batched V8 calls if unavailable.
  */
 async function getContactAccountLinks(accounts, contacts) {
     const contactToAccounts = new Map();
@@ -469,7 +494,33 @@ async function getContactAccountLinks(accounts, contacts) {
         }
     }
 
-    // 2. Fetch many-to-many relationship links from the smaller collection (15 concurrent requests)
+    // 2. Fast path: Fetch all many-to-many links in one SQL query via custom V8 endpoint
+    try {
+        const token = await getAccessToken();
+        const response = await fetch(`${SUITECRM_URL}/V8/custom/vinttro/v1/account-contact-links`, {
+            method: 'GET',
+            headers: {
+                'Authorization': `Bearer ${token}`,
+                'Accept': 'application/vnd.api+json'
+            }
+        });
+
+        if (response.ok) {
+            const payload = await response.json();
+            const rows = payload.data || [];
+            for (const row of rows) {
+                addLink(row.contact_id, row.account_id);
+            }
+            console.log(`✅ [SuiteCRM Sync] Loaded ${rows.length} account-contact links in 1 bulk query`);
+            return contactToAccounts;
+        }
+
+        console.warn(`[SuiteCRM Sync Warning] Bulk links endpoint returned ${response.status}; falling back to batched lookups`);
+    } catch (err) {
+        console.warn(`[SuiteCRM Sync Warning] Bulk links endpoint failed (${err.message}); falling back to batched lookups`);
+    }
+
+    // 3. Fallback path if custom endpoint is not yet deployed
     if (accounts.length <= contacts.length) {
         await mapWithConcurrency(accounts, 15, async (account) => {
             const relatedContactIds = await getRelatedRecordIds('Accounts', account.id, 'contacts');

@@ -621,11 +621,11 @@ function visp_render_sync_crm_page(): void {
                             <span class="visp-stat-value" id="visp-stat-opportunities"><?php echo esc_html( (string) ( $last_sync['total_opportunities'] ?? '0' ) ); ?></span>
                         </div>
                         <div class="visp-stat-box">
-                            <span class="visp-stat-label">Indexed Phone Numbers</span>
+                            <span class="visp-stat-label">Phone Numbers</span>
                             <span class="visp-stat-value" id="visp-stat-phones"><?php echo esc_html( (string) ( $last_sync['indexed_phone_numbers'] ?? '0' ) ); ?></span>
                         </div>
                         <div class="visp-stat-box">
-                            <span class="visp-stat-label">Indexed Client Summary</span>
+                            <span class="visp-stat-label">Client Summary</span>
                             <span class="visp-stat-value" id="visp-stat-summaries"><?php echo esc_html( (string) ( $last_sync['indexed_client_summaries'] ?? '0' ) ); ?></span>
                         </div>
                     </div>

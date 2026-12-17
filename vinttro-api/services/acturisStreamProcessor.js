@@ -83,10 +83,9 @@ class ActurisStreamProcessor {
         }
     }
 
-    async _processRiskStream(filePath, fromLine) {
-        const stats = { totalRows: 0, opportunities: 0, created: 0, updated: 0, failed: 0 };
-        let currentVersionRef = null;
-        let currentRows = [];
+async _processRiskStream(filePath, fromLine) {
+        const stats = { totalRows: 0, opportunities: 0, created: 0, updated: 0, skipped: 0, failed: 0 };
+        const oppGroups = new Map(); // versionRef -> rows[]
 
         console.log(`[StreamProcessor] Opening CSV read stream from line ${fromLine}...`);
 
@@ -106,47 +105,128 @@ class ActurisStreamProcessor {
             const rowVersion = (row['Version Ref.'] || '').trim();
             if (!rowVersion) continue;
 
-            if (currentVersionRef && rowVersion !== currentVersionRef) {
-                console.log(`[StreamProcessor] Assembled Opportunity OPP-${currentVersionRef} (${currentRows.length} rows). Processing...`);
-                await this._handleOpportunity(currentVersionRef, currentRows, stats);
-                currentRows = [];
+            if (!oppGroups.has(rowVersion)) {
+                oppGroups.set(rowVersion, []);
             }
-
-            currentVersionRef = rowVersion;
-            currentRows.push(row);
+            oppGroups.get(rowVersion).push(row);
         }
 
-        // Flush last opportunity
-        if (currentVersionRef && currentRows.length > 0) {
-            console.log(`[StreamProcessor] Assembled final Opportunity OPP-${currentVersionRef} (${currentRows.length} rows). Processing...`);
-            await this._handleOpportunity(currentVersionRef, currentRows, stats);
+        const groups = Array.from(oppGroups.entries());
+        stats.opportunities = groups.length;
+        if (groups.length === 0) return stats;
+
+        // 1. Pre-load Accounts, Contacts, Links & Opportunities ONCE in parallel
+        const t0 = Date.now();
+        const [allAccounts, allContacts, allOpps] = await Promise.all([
+            suitecrm.getAllAccounts(),
+            suitecrm.getAllContacts(),
+            typeof suitecrm.getAllOpportunities === 'function'
+                ? suitecrm.getAllOpportunities()
+                : Promise.resolve([])
+        ]);
+        const contactToAccounts = await suitecrm.getContactAccountLinks(allAccounts, allContacts);
+
+        const accountByName = new Map();
+        for (const acc of allAccounts) {
+            const nameKey = String(acc.attributes?.name || '').trim().toLowerCase();
+            if (nameKey) accountByName.set(nameKey, acc);
         }
+
+        const contactByRef = new Map();
+        const contactByEmail = new Map();
+        const contactByName = new Map();
+        for (const c of allContacts) {
+            const attrs = c.attributes || {};
+            const ref = String(attrs.acturis_contact_ref_c || '').trim();
+            const email = String(attrs.email1 || '').trim().toLowerCase();
+            const fullName = `${attrs.first_name || ''} ${attrs.last_name || ''}`.trim().toLowerCase();
+            if (ref) contactByRef.set(ref, c);
+            if (email) contactByEmail.set(email, c);
+            if (fullName) contactByName.set(fullName, c);
+        }
+
+        const oppByRef = new Map();
+        for (const o of allOpps) {
+            const attrs = o.attributes || {};
+            const oppRef = String(attrs.acturis_version_ref_c || '').replace(/^OPP-/i, '').trim();
+            if (oppRef) oppByRef.set(oppRef, o);
+        }
+        const inFlightAccounts = new Map();
+        const resolveAccount = async (name, attrs) => {
+            if (!name) return null;
+            const key = name.trim().toLowerCase();
+            if (accountByName.has(key)) return accountByName.get(key).id;
+            if (inFlightAccounts.has(key)) return inFlightAccounts.get(key);
+
+            const promise = suitecrm.findOrCreateAccount(name, attrs)
+                .then((id) => {
+                    if (id) {
+                        accountByName.set(key, { id, attributes: { name, ...attrs } });
+                    }
+                    return id;
+                })
+                .finally(() => inFlightAccounts.delete(key));
+
+            inFlightAccounts.set(key, promise);
+            return promise;
+        };
+
+        const context = {
+            resolveAccount,
+            contactByRef,
+            contactByEmail,
+            contactByName,
+            contactToAccounts,
+            oppByRef,
+            hasAllOpps: typeof suitecrm.getAllOpportunities === 'function'
+        };
+
+        console.log(
+            `[StreamProcessor] Pre-loaded ${allAccounts.length} accounts, ${allContacts.length} contacts & ${allOpps.length} opportunities in ${Date.now() - t0}ms`
+        );
+
+        // 2. Process assembled opportunities with bounded concurrency (10 workers)
+        await this._mapWithConcurrency(groups, 10, async ([versionRef, rows]) => {
+            await this._handleOpportunity(versionRef, rows, stats, context);
+        });
 
         return stats;
     }
 
-    async _handleOpportunity(versionRef, rows, stats) {
-        stats.opportunities++;
+    async _handleOpportunity(versionRef, rows, stats, ctx) {
         try {
             const opp = this.riskMapper.assembleOpportunity(versionRef, rows);
             const oppAttributes = this.riskMapper.mapOpportunityAttributes(opp);
 
-            console.log(`[StreamProcessor] -> Proposer: ${opp.client.first_name} ${opp.client.surname} (Ref: ${opp.client.contact_ref || 'N/A'}) | Vehicles: ${opp.vehicles.length} | Drivers: ${opp.drivers.length}`);
-
-            // 1. Resolve or Create Contact & Account(s)
-            const { contactId, accountId } = await this._resolveClientAndAccount(opp);
-
+            // 1. Resolve or Create Contact & Account(s) from memory
+            const { contactId, accountId } = await this._resolveClientAndAccount(opp, ctx);
             if (accountId) {
                 oppAttributes.account_id = accountId;
             }
 
-            // 2. Check if Opportunity already exists
-            const existingOppId = await suitecrm.findOpportunityByRef(opp.opportunity_id);
+            // 2. Lookup existing Opportunity from memory (fallback to API only if getAllOpportunities wasn't present)
+            const oppRefKey = String(opp.opportunity_id || versionRef || '').replace(/^OPP-/i, '').trim();
+            let existingOpp = oppRefKey ? ctx.oppByRef.get(oppRefKey) : null;
+            let existingOppId = existingOpp?.id || null;
+
+            if (!existingOppId && !ctx.hasAllOpps) {
+                existingOppId = await suitecrm.findOpportunityByRef(opp.opportunity_id);
+            }
 
             if (existingOppId) {
+                const needsUpdate = existingOpp
+                    ? this._hasChanged(existingOpp.attributes, oppAttributes, oppRefKey)
+                    : true;
+
+                if (!needsUpdate) {
+                    stats.skipped++;
+                    return;
+                }
+
                 await suitecrm.updateRecord('Opportunities', existingOppId, oppAttributes);
-                stats.updated++;
-                console.log(`[StreamProcessor] 🔄 Updated SuiteCRM Opportunity: OPP-${versionRef} (${existingOppId})`);
+                if (existingOpp) {
+                    existingOpp.attributes = { ...existingOpp.attributes, ...oppAttributes };
+                }
 
                 if (contactId) {
                     await suitecrm.linkRelationship('Opportunities', existingOppId, 'contacts', contactId);
@@ -154,6 +234,9 @@ class ActurisStreamProcessor {
                 if (accountId) {
                     await suitecrm.linkRelationship('Opportunities', existingOppId, 'accounts', accountId);
                 }
+
+                stats.updated++;
+                console.log(`[StreamProcessor] 🔄 Updated SuiteCRM Opportunity: OPP-${versionRef} (${existingOppId})`);
             } else {
                 const relationships = {};
                 if (contactId) {
@@ -165,6 +248,11 @@ class ActurisStreamProcessor {
 
                 const createdRes = await suitecrm.createRecord('Opportunities', oppAttributes, relationships);
                 const newOppId = createdRes?.data?.id;
+
+                if (newOppId && oppRefKey) {
+                    ctx.oppByRef.set(oppRefKey, { id: newOppId, attributes: { ...oppAttributes } });
+                }
+
                 stats.created++;
                 console.log(`[StreamProcessor] ✨ Created SuiteCRM Opportunity: OPP-${versionRef} (${newOppId || 'OK'})`);
             }
@@ -174,13 +262,16 @@ class ActurisStreamProcessor {
         }
     }
 
-    async _resolveClientAndAccount(opp) {
+    async _resolveClientAndAccount(opp, ctx) {
         const client = opp.client || {};
         const addr = opp.correspondence_address || {};
         const firstName = client.first_name || '';
         const lastName = client.surname || client.contact_name || '';
+        const contactRef = String(client.contact_ref || '').trim();
+        const emailKey = String(client.email || '').trim().toLowerCase();
+        const nameKey = `${firstName} ${lastName}`.trim().toLowerCase();
 
-        if (!firstName && !lastName && !client.contact_ref) {
+        if (!firstName && !lastName && !contactRef) {
             return { contactId: null, accountId: null };
         }
 
@@ -192,9 +283,9 @@ class ActurisStreamProcessor {
             billing_address_country: addr['Country'] || 'UK'
         };
 
-        // 1. Always resolve or create Personal Client Account (Private Client)
-        const personFullName = `${firstName} ${lastName}`.trim() || `Acturis Client ${client.contact_ref}`;
-        const personalAccountId = await suitecrm.findOrCreateAccount(personFullName, {
+        // 1. Resolve or create Personal Client Account (Private Client)
+        const personFullName = `${firstName} ${lastName}`.trim() || `Acturis Client ${contactRef}`;
+        const personalAccountId = await ctx.resolveAccount(personFullName, {
             account_type: 'Private Client',
             ...addressFields
         });
@@ -203,26 +294,24 @@ class ActurisStreamProcessor {
         const isCommercial = (client.client_type || '').toLowerCase().includes('commercial');
         let businessAccountId = null;
         if (isCommercial && client.contact_name) {
-            businessAccountId = await suitecrm.findOrCreateAccount(client.contact_name, {
+            businessAccountId = await ctx.resolveAccount(client.contact_name, {
                 account_type: 'Customer',
                 ...addressFields
             });
         }
 
-        // 3. Lookup existing Contact: Acturis Contact Ref -> Email -> Exact Name
-        let contactId = null;
-        if (client.contact_ref) {
-            contactId = await suitecrm.findContactByRef(client.contact_ref);
-        }
-        if (!contactId && client.email) {
-            contactId = await suitecrm.findContactByEmail(client.email);
-        }
-        if (!contactId && firstName && lastName) {
-            contactId = await suitecrm.findContactByName(firstName, lastName);
-        }
+        // 3. Lookup existing Contact from memory (strictly guarding against overwriting a different Acturis Ref)
+        const byRef = contactRef ? ctx.contactByRef.get(contactRef) : null;
+        const byEmail = !byRef && emailKey ? ctx.contactByEmail.get(emailKey) : null;
+        const byName = !byRef && !byEmail && nameKey ? ctx.contactByName.get(nameKey) : null;
 
-        // 4. Create Contact if not found, or update & link Accounts if matched
-        if (!contactId) {
+        const candidate = byEmail || byName;
+        const candidateRef = String(candidate?.attributes?.acturis_contact_ref_c || '').trim();
+        const existingContact = byRef || (candidate && (!candidateRef || candidateRef === contactRef) ? candidate : null);
+
+        let contactId = existingContact?.id || null;
+
+        if (!existingContact) {
             const contactAttrs = {
                 salutation: client.title || '',
                 first_name: firstName,
@@ -236,7 +325,7 @@ class ActurisStreamProcessor {
                 primary_address_postalcode: addressFields.billing_address_postalcode,
                 primary_address_country: addressFields.billing_address_country,
                 lead_source: 'Acturis Import',
-                acturis_contact_ref_c: client.contact_ref || '',
+                acturis_contact_ref_c: contactRef,
                 sync_status_c: 'Synced'
             };
 
@@ -251,38 +340,87 @@ class ActurisStreamProcessor {
             const createdContact = await suitecrm.createRecord('Contacts', contactAttrs, rels);
             contactId = createdContact?.data?.id || null;
 
-            if (contactId && businessAccountId) {
-                await suitecrm.linkRelationship('Contacts', contactId, 'accounts', businessAccountId);
+            if (contactId) {
+                const createdObj = { id: contactId, attributes: { ...contactAttrs } };
+                if (contactRef) ctx.contactByRef.set(contactRef, createdObj);
+                if (emailKey) ctx.contactByEmail.set(emailKey, createdObj);
+                if (nameKey) ctx.contactByName.set(nameKey, createdObj);
+
+                const links = new Set();
+                if (personalAccountId) links.add(personalAccountId);
+                if (businessAccountId) {
+                    await suitecrm.linkRelationship('Contacts', contactId, 'accounts', businessAccountId);
+                    links.add(businessAccountId);
+                }
+                ctx.contactToAccounts.set(contactId, links);
             }
 
-            console.log(`[StreamProcessor] 👤 Created Contact: ${firstName} ${lastName} (${contactId}) [Ref: ${client.contact_ref || 'N/A'}]`);
+            console.log(`[StreamProcessor] 👤 Created Contact: ${firstName} ${lastName} (${contactId}) [Ref: ${contactRef || 'N/A'}]`);
         } else {
+            const existingLinks = ctx.contactToAccounts.get(contactId) || new Set();
             const patchAttrs = {};
-            if (client.contact_ref) patchAttrs.acturis_contact_ref_c = client.contact_ref;
-            if (personalAccountId) patchAttrs.account_id = personalAccountId;
+            if (contactRef && String(existingContact.attributes?.acturis_contact_ref_c || '').trim() !== contactRef) {
+                patchAttrs.acturis_contact_ref_c = contactRef;
+            }
+            if (personalAccountId && !existingLinks.has(personalAccountId)) {
+                patchAttrs.account_id = personalAccountId;
+            }
 
             if (Object.keys(patchAttrs).length > 0) {
                 await suitecrm.updateRecord('Contacts', contactId, patchAttrs);
+                existingContact.attributes = { ...existingContact.attributes, ...patchAttrs };
             }
-            if (personalAccountId) {
+            if (personalAccountId && !existingLinks.has(personalAccountId)) {
                 await suitecrm.linkRelationship('Contacts', contactId, 'accounts', personalAccountId);
+                existingLinks.add(personalAccountId);
             }
-            if (businessAccountId) {
+            if (businessAccountId && !existingLinks.has(businessAccountId)) {
                 await suitecrm.linkRelationship('Contacts', contactId, 'accounts', businessAccountId);
+                existingLinks.add(businessAccountId);
             }
-
-            console.log(`[StreamProcessor] 🔗 Matched existing Contact: ${firstName} ${lastName} (${contactId})`);
+            ctx.contactToAccounts.set(contactId, existingLinks);
         }
 
-        // Attach commercial account to commercial opportunities, otherwise personal account
         return {
             contactId,
             accountId: businessAccountId || personalAccountId
         };
     }
 
+async _mapWithConcurrency(items, concurrency, fn) {
+        let index = 0;
+        const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+            while (index < items.length) {
+                const current = index++;
+                await fn(items[current], current);
+            }
+        });
+        await Promise.all(workers);
+    }
+
+    _hasChanged(existingAttrs = {}, nextAttrs = {}, debugRef = '') {
+        const decodeEntities = (str) => String(str ?? '')
+            .replace(/&#0*39;|&apos;/g, "'")
+            .replace(/&quot;/g, '"')
+            .replace(/&amp;/g, '&')
+            .trim();
+
+        for (const [key, val] of Object.entries(nextAttrs)) {
+            const nextVal = decodeEntities(val);
+            const currVal = decodeEntities(existingAttrs[key]);
+            if (nextVal !== currVal) {
+                if (debugRef) {
+                    console.log(`[Diff ${debugRef}] ${key}: "${currVal}" -> "${nextVal}"`);
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
     async _processClientStream(filePath, fromLine) {
         const stats = { totalRows: 0, created: 0, updated: 0, skipped: 0, failed: 0 };
+        const rows = [];
 
         const parser = this._createUtf8Stream(filePath).pipe(
             parse({
@@ -296,58 +434,124 @@ class ActurisStreamProcessor {
         );
 
         for await (const row of parser) {
-            stats.totalRows++;
+            rows.push(row);
+        }
+        stats.totalRows = rows.length;
+        if (rows.length === 0) return stats;
+
+        // 1. Pre-load Accounts & Contacts ONCE into in-memory Maps
+// 1. Pre-load Accounts, Contacts, AND existing Account-Contact links ONCE
+        const t0 = Date.now();
+        const [allAccounts, allContacts] = await Promise.all([
+            suitecrm.getAllAccounts(),
+            suitecrm.getAllContacts()
+        ]);
+        const contactToAccounts = await suitecrm.getContactAccountLinks(allAccounts, allContacts);
+
+        const accountByName = new Map();
+        for (const acc of allAccounts) {
+            const nameKey = String(acc.attributes?.name || '').trim().toLowerCase();
+            if (nameKey) accountByName.set(nameKey, acc);
+        }
+
+        const contactByRef = new Map();
+        const contactByEmail = new Map();
+        const contactByName = new Map();
+        for (const c of allContacts) {
+            const attrs = c.attributes || {};
+            const ref = String(attrs.acturis_contact_ref_c || '').trim();
+            const email = String(attrs.email1 || '').trim().toLowerCase();
+            const fullName = `${attrs.first_name || ''} ${attrs.last_name || ''}`.trim().toLowerCase();
+            if (ref) contactByRef.set(ref, c);
+            if (email) contactByEmail.set(email, c);
+            if (fullName) contactByName.set(fullName, c);
+        }
+
+        // Prevent duplicate concurrent Account creation for the same name
+        const inFlightAccounts = new Map();
+        const resolveAccount = async (accountSpec) => {
+            if (!accountSpec?.name) return null;
+            const key = accountSpec.name.trim().toLowerCase();
+            if (accountByName.has(key)) return accountByName.get(key).id;
+            if (inFlightAccounts.has(key)) return inFlightAccounts.get(key);
+
+            const promise = suitecrm.findOrCreateAccount(accountSpec.name, accountSpec.attributes)
+                .then((id) => {
+                    if (id) {
+                        accountByName.set(key, { id, attributes: { name: accountSpec.name, ...accountSpec.attributes } });
+                    }
+                    return id;
+                })
+                .finally(() => inFlightAccounts.delete(key));
+
+            inFlightAccounts.set(key, promise);
+            return promise;
+        };
+
+        console.log(`[StreamProcessor] Pre-loaded ${allAccounts.length} accounts & ${allContacts.length} contacts in ${Date.now() - t0}ms`);
+
+        // 2. Process rows with bounded concurrency (10 parallel workers)
+        await this._mapWithConcurrency(rows, 10, async (row) => {
             try {
                 const mapped = this.clientMapper.map(row);
                 const { contactRef, email, personalAccount, businessAccount, attributes } = mapped;
 
                 if (!contactRef && !attributes.last_name) {
                     stats.skipped++;
-                    continue;
+                    return;
                 }
 
-                // 1. Always resolve or create the Personal Client Account (Private Client)
-                let personalAccountId = null;
-                if (personalAccount?.name) {
-                    personalAccountId = await suitecrm.findOrCreateAccount(
-                        personalAccount.name,
-                        personalAccount.attributes
-                    );
-                    if (personalAccountId) {
-                        attributes.account_id = personalAccountId;
+                // Resolve accounts from memory (only hits SuiteCRM if brand new)
+                const personalAccountId = await resolveAccount(personalAccount);
+                if (personalAccountId) {
+                    attributes.account_id = personalAccountId;
+                }
+                const businessAccountId = await resolveAccount(businessAccount);
+
+                // Lookup existing Contact from memory
+                const emailKey = String(email || '').trim().toLowerCase();
+                const nameKey = `${attributes.first_name || ''} ${attributes.last_name || ''}`.trim().toLowerCase();
+
+                const byRef = contactRef ? contactByRef.get(contactRef) : null;
+                const byEmail = !byRef && emailKey ? contactByEmail.get(emailKey) : null;
+                const byName = !byRef && !byEmail && nameKey ? contactByName.get(nameKey) : null;
+
+                const candidate = byEmail || byName;
+                const candidateRef = String(candidate?.attributes?.acturis_contact_ref_c || '').trim();
+                const existingContact = byRef || (candidate && (!candidateRef || candidateRef === contactRef) ? candidate : null);
+                
+                if (existingContact) {
+                    const existingLinks = contactToAccounts.get(existingContact.id) || new Set();
+                    const compareAttrs = { ...attributes };
+
+                    // If already linked to the personal account, don't ping-pong account_id
+                    // when SuiteCRM points account_id at the linked business account.
+                    if (personalAccountId && existingLinks.has(personalAccountId)) {
+                        delete compareAttrs.account_id;
                     }
-                }
 
-                // 2. If Is Individual? = No, also resolve or create the Business Account (Customer)
-                let businessAccountId = null;
-                if (businessAccount?.name) {
-                    businessAccountId = await suitecrm.findOrCreateAccount(
-                        businessAccount.name,
-                        businessAccount.attributes
-                    );
-                }
+                    const needsUpdate = this._hasChanged(existingContact.attributes, compareAttrs, contactRef);
+                    const needsAccountLink = personalAccountId && !existingLinks.has(personalAccountId);
+                    const needsBusinessLink = businessAccountId && !existingLinks.has(businessAccountId);
 
-                // 3. Lookup existing Contact: Acturis Contact Ref -> Email -> Exact Name
-                let existingContactId = null;
-                if (contactRef) {
-                    existingContactId = await suitecrm.findContactByRef(contactRef);
-                }
-                if (!existingContactId && email) {
-                    existingContactId = await suitecrm.findContactByEmail(email);
-                }
-                if (!existingContactId && attributes.first_name && attributes.last_name) {
-                    existingContactId = await suitecrm.findContactByName(attributes.first_name, attributes.last_name);
-                }
-
-                if (existingContactId) {
-                    await suitecrm.updateRecord('Contacts', existingContactId, attributes);
-
-                    if (personalAccountId) {
-                        await suitecrm.linkRelationship('Contacts', existingContactId, 'accounts', personalAccountId);
+                    if (!needsUpdate && !needsAccountLink && !needsBusinessLink) {
+                        stats.skipped++;
+                        return;
                     }
-                    if (businessAccountId) {
-                        await suitecrm.linkRelationship('Contacts', existingContactId, 'accounts', businessAccountId);
+
+                    if (needsUpdate) {
+                        await suitecrm.updateRecord('Contacts', existingContact.id, attributes);
+                        existingContact.attributes = { ...existingContact.attributes, ...attributes };
                     }
+                    if (needsAccountLink) {
+                        await suitecrm.linkRelationship('Contacts', existingContact.id, 'accounts', personalAccountId);
+                        existingLinks.add(personalAccountId);
+                    }
+                    if (needsBusinessLink) {
+                        await suitecrm.linkRelationship('Contacts', existingContact.id, 'accounts', businessAccountId);
+                        existingLinks.add(businessAccountId);
+                    }
+                    contactToAccounts.set(existingContact.id, existingLinks);
 
                     stats.updated++;
                     console.log(`[StreamProcessor] 🔄 Updated Contact: ${attributes.first_name} ${attributes.last_name} [Ref: ${contactRef}]${businessAccount ? ` + Business: ${businessAccount.name}` : ''}`);
@@ -359,8 +563,15 @@ class ActurisStreamProcessor {
                     const createdContact = await suitecrm.createRecord('Contacts', attributes, rels);
                     const newContactId = createdContact?.data?.id;
 
-                    if (newContactId && businessAccountId) {
-                        await suitecrm.linkRelationship('Contacts', newContactId, 'accounts', businessAccountId);
+                    if (newContactId) {
+                        const createdObj = { id: newContactId, attributes: { ...attributes } };
+                        if (contactRef) contactByRef.set(contactRef, createdObj);
+                        if (emailKey) contactByEmail.set(emailKey, createdObj);
+                        if (nameKey) contactByName.set(nameKey, createdObj);
+
+                        if (businessAccountId) {
+                            await suitecrm.linkRelationship('Contacts', newContactId, 'accounts', businessAccountId);
+                        }
                     }
 
                     stats.created++;
@@ -370,7 +581,7 @@ class ActurisStreamProcessor {
                 stats.failed++;
                 console.error(`[StreamProcessor] ⚠️ Client Row Error (Ref ${row['Contact Ref.']}): ${err.message}`);
             }
-        }
+        });
 
         return stats;
     }

@@ -1,5 +1,5 @@
 <?php
-// created: 2026-11-05 07:02:59
+// created: 2026-12-22 11:38:31
 $dictionary["visp_vehicle"]["fields"]["visp_vehicle_visp_vehicle_issue"] = array (
   'name' => 'visp_vehicle_visp_vehicle_issue',
   'type' => 'link',

@@ -95,6 +95,7 @@ array (
         7 => 
         array (
           0 => 'description',
+          1 => '',
         ),
       ),
       'LBL_PANEL_ASSIGNMENT' => 

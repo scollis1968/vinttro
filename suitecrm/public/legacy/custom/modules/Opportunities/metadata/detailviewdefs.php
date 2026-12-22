@@ -142,6 +142,7 @@ array (
             'name' => 'description',
             'nl2br' => true,
           ),
+          1 => '',
         ),
       ),
       'LBL_PANEL_ASSIGNMENT' => 

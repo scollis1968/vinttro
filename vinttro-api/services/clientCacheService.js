@@ -98,18 +98,55 @@ async function getClientByCli(rawCli) {
 }
 
 /**
+ * Extracts lightweight policy fields from a visp_policy record for client_summary
+ * (intentionally omits risk_detail to keep Redis payloads small).
+ */
+function buildPolicySummary(policyRecord) {
+    if (!policyRecord) return null;
+    const p = policyRecord.attributes || policyRecord;
+    return {
+        id: policyRecord.id,
+        name: p.name || '',
+        acturis_version_ref: p.acturis_version_ref || '',
+        acturis_root_policy_ref: p.acturis_root_policy_ref || '',
+        insurer_policy_no: p.insurer_policy_no || '',
+        primary_insurer: p.primary_insurer || '',
+        policy_status: p.policy_status || '',
+        business_event: p.business_event || '',
+        account_exec: p.account_exec || '',
+        inception_date: p.inception_date || '',
+        effective_date: p.effective_date || '',
+        expiry_date: p.expiry_date || '',
+        cancellation_date: p.cancellation_date || '',
+        gwp: p.gwp ?? null,
+        total_client_invoice: p.total_client_invoice ?? null,
+        total_client_outstanding: p.total_client_outstanding ?? null,
+        is_latest: p.is_latest ?? '0'
+    };
+}
+
+/**
  * Full Nightly/Daytime Sync: Pulls Accounts, Contacts, Relationships & Opportunities
  * from SuiteCRM and atomically swaps the Redis dataset.
  */
 async function syncClientsFromSuiteCRM() {
     const startTime = Date.now();
 
-    // 1. Fetch Accounts, Contacts, and Opportunities in parallel
-    const [accounts, contacts, opportunities] = await Promise.all([
+    // 1. Fetch Accounts, Contacts, Opportunities & Policies in parallel
+    const [accounts, contacts, opportunities, policies] = await Promise.all([
         suitecrmService.getAllAccounts(),
         suitecrmService.getAllContacts(),
-        suitecrmService.getAllOpportunities()
+        suitecrmService.getAllOpportunities(),
+        typeof suitecrmService.getAllModuleRecords === 'function'
+            ? suitecrmService.getAllModuleRecords('visp_policy')
+            : Promise.resolve([])
     ]);
+
+    const policyByVersionRef = new Map();
+    for (const pol of policies || []) {
+        const vRef = String(pol.attributes?.acturis_version_ref || '').trim();
+        if (vRef) policyByVersionRef.set(vRef, pol);
+    }
 
     if (!contacts || contacts.length === 0) {
         return { success: false, message: 'No contacts retrieved from SuiteCRM' };
@@ -134,6 +171,9 @@ async function syncClientsFromSuiteCRM() {
         const accId = oppAttr.account_id || opp.relationships?.accounts?.data?.id;
         if (!accId) continue;
 
+        const versionRef = String(oppAttr.acturis_version_ref_c || '').replace(/^OPP-/i, '').trim();
+        const linkedPolicy = versionRef ? policyByVersionRef.get(versionRef) : null;
+
         if (!oppsByClientId.has(accId)) {
             oppsByClientId.set(accId, []);
         }
@@ -144,6 +184,7 @@ async function syncClientsFromSuiteCRM() {
             tab_tooltip: oppAttr.description || oppAttr.name || '',
             status: oppAttr.sales_stage || 'active',
             product: oppAttr.product_c || null,
+            policy: buildPolicySummary(linkedPolicy),
             raw: oppAttr
         });
     }
@@ -515,7 +556,19 @@ async function syncClientFromSuiteCRM(clientId) {
     let opportunities = [];
     if (typeof suitecrmService.getAllOpportunities === 'function') {
         try {
-            const allOpps = await suitecrmService.getAllOpportunities();
+            const [allOpps, allPolicies] = await Promise.all([
+                suitecrmService.getAllOpportunities(),
+                typeof suitecrmService.getAllModuleRecords === 'function'
+                    ? suitecrmService.getAllModuleRecords('visp_policy')
+                    : Promise.resolve([])
+            ]);
+
+            const policyByVersionRef = new Map();
+            for (const pol of allPolicies || []) {
+                const vRef = String(pol.attributes?.acturis_version_ref || '').trim();
+                if (vRef) policyByVersionRef.set(vRef, pol);
+            }
+
             const clientOpps = (allOpps || []).filter((opp) => {
                 const oppAttr = opp.attributes || opp;
                 const linkedAccId = oppAttr.account_id || opp.relationships?.accounts?.data?.id;
@@ -524,13 +577,17 @@ async function syncClientFromSuiteCRM(clientId) {
 
             opportunities = clientOpps.map((opp) => {
                 const oppAttr = opp.attributes || opp;
+                const versionRef = String(oppAttr.acturis_version_ref_c || '').replace(/^OPP-/i, '').trim();
+                const linkedPolicy = versionRef ? policyByVersionRef.get(versionRef) : null;
+
                 return {
                     id: opp.id,
                     type: (oppAttr.policy_type_c || oppAttr.opportunity_type || 'business').toLowerCase(),
-                    tab_label: oppAttr.name || 'Policy',
+                    tab_label: buildOpportunityTabLabel(oppAttr),
                     tab_tooltip: oppAttr.description || oppAttr.name || '',
                     status: oppAttr.sales_stage || 'active',
                     product: oppAttr.product_c || null,
+                    policy: buildPolicySummary(linkedPolicy),
                     raw: oppAttr
                 };
             });

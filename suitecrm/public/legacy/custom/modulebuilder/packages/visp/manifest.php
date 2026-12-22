@@ -61,9 +61,9 @@ $manifest = array (
   'icon' => '',
   'is_uninstallable' => true,
   'name' => 'visp',
-  'published_date' => '2026-11-07 12:03:26',
+  'published_date' => '2026-12-22 11:38:31',
   'type' => 'module',
-  'version' => 1794053006,
+  'version' => 1797939511,
   'remove_tables' => 'prompt',
 );
 

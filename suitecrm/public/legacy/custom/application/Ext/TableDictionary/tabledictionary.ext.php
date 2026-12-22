@@ -3,6 +3,11 @@
 
  
  //WARNING: The contents of this file are auto-generated
+include('custom/metadata/visp_policy_contactsMetaData.php');
+
+
+ 
+ //WARNING: The contents of this file are auto-generated
 include('custom/metadata/visp_vehicle_visp_vehicle_checkMetaData.php');
 
 
@@ -50,7 +55,22 @@ $dictionary['media_objects'] = array(
 );
  
  //WARNING: The contents of this file are auto-generated
+include('custom/metadata/visp_vehicle_opportunitiesMetaData.php');
+
+
+ 
+ //WARNING: The contents of this file are auto-generated
 include('custom/metadata/visp_driver_visp_fleet_membershipsMetaData.php');
+
+
+ 
+ //WARNING: The contents of this file are auto-generated
+include('custom/metadata/visp_policy_opportunitiesMetaData.php');
+
+
+ 
+ //WARNING: The contents of this file are auto-generated
+include('custom/metadata/visp_vehicle_contactsMetaData.php');
 
 
  
@@ -60,7 +80,17 @@ include('custom/metadata/visp_fleet_memberships_contactsMetaData.php');
 
  
  //WARNING: The contents of this file are auto-generated
-include('custom/metadata/visp_lead_am_projecttemplatesMetaData.php');
+include('custom/metadata/visp_vehicle_accountsMetaData.php');
+
+
+ 
+ //WARNING: The contents of this file are auto-generated
+include('custom/metadata/visp_policy_accountsMetaData.php');
+
+
+ 
+ //WARNING: The contents of this file are auto-generated
+include('custom/metadata/visp_policy_visp_vehicleMetaData.php');
 
 
  

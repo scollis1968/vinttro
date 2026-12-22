@@ -2,7 +2,7 @@
  //WARNING: The contents of this file are auto-generated
 
 
- // created: 2026-11-05 07:02:59
+ // created: 2026-12-22 11:38:32
 $layout_defs["visp_vehicle_issue"]["subpanel_setup"]['visp_vehicle_issue_notes'] = array (
   'order' => 100,
   'module' => 'Notes',

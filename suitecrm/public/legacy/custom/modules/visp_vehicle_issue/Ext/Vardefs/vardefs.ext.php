@@ -2,7 +2,7 @@
  //WARNING: The contents of this file are auto-generated
 
 
-// created: 2026-11-05 07:02:59
+// created: 2026-12-22 11:38:31
 $dictionary["visp_vehicle_issue"]["fields"]["visp_vehicle_visp_vehicle_issue"] = array (
   'name' => 'visp_vehicle_visp_vehicle_issue',
   'type' => 'link',
@@ -36,7 +36,7 @@ $dictionary["visp_vehicle_issue"]["fields"]["visp_vehicle_visp_vehicle_issuevisp
 );
 
 
-// created: 2026-11-05 07:02:59
+// created: 2026-12-22 11:38:32
 $dictionary["visp_vehicle_issue"]["fields"]["visp_vehicle_issue_notes"] = array (
   'name' => 'visp_vehicle_issue_notes',
   'type' => 'link',
@@ -49,7 +49,7 @@ $dictionary["visp_vehicle_issue"]["fields"]["visp_vehicle_issue_notes"] = array 
 );
 
 
-// created: 2026-11-05 07:02:59
+// created: 2026-12-22 11:38:31
 $dictionary["visp_vehicle_issue"]["fields"]["visp_vehicle_check_visp_vehicle_issue"] = array (
   'name' => 'visp_vehicle_check_visp_vehicle_issue',
   'type' => 'link',

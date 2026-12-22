@@ -72,6 +72,9 @@ $moduleList[] = 'visp_fleet';
 $beanList['visp_driver'] = 'visp_driver';
 $beanFiles['visp_driver'] = 'modules/visp_driver/visp_driver.php';
 $moduleList[] = 'visp_driver';
+$beanList['visp_policy'] = 'visp_policy';
+$beanFiles['visp_policy'] = 'modules/visp_policy/visp_policy.php';
+$moduleList[] = 'visp_policy';
 
 
 ?>

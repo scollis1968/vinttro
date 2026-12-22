@@ -710,10 +710,19 @@ async function linkRelationship(sourceModule, sourceId, linkName, targetId) {
     const token = await getAccessToken();
     const relUrl = `${SUITECRM_URL}/V8/module/${sourceModule}/${sourceId}/relationships/${linkName}`;
 
-    const targetType = linkName === 'contacts' ? 'Contacts'
-        : linkName === 'accounts' ? 'Accounts'
-        : linkName === 'opportunities' ? 'Opportunities'
-        : linkName;
+    const moduleMap = {
+        contacts: 'Contacts',
+        accounts: 'Accounts',
+        opportunities: 'Opportunities',
+        visp_policy_contacts: 'Contacts',
+        visp_policy_accounts: 'Accounts',
+        visp_policy_opportunities: 'Opportunities',
+        visp_vehicle_contacts: 'Contacts',
+        visp_policy_visp_vehicle: 'visp_vehicle',
+        visp_vehicle_opportunities: 'Opportunities'
+    };
+    
+    const targetType = moduleMap[linkName] || linkName;
 
     const response = await fetch(relUrl, {
         method: 'POST',
@@ -739,6 +748,25 @@ async function linkRelationship(sourceModule, sourceId, linkName, targetId) {
     return true;
 }
 
+async function getAllModuleRecords(moduleName, pageSize = 500) {
+    let currentPage = 1;
+    let totalPages = 1;
+    let allRecords = [];
+
+    do {
+        const res = await getModuleRecords(moduleName, {
+            'page[size]': pageSize,
+            'page[number]': currentPage
+        });
+        const records = res?.data || [];
+        totalPages = res?.meta?.['total-pages'] || 1;
+        allRecords = allRecords.concat(records);
+        currentPage++;
+    } while (currentPage <= totalPages);
+
+    return allRecords;
+}
+
 module.exports = {
     getAccessToken,
     createRecord,
@@ -762,5 +790,6 @@ module.exports = {
     mapWithConcurrency,
     getContactAccountLinks,
     getModuleRecords,
-    getRecordById
+    getRecordById,
+    getAllModuleRecords
 };

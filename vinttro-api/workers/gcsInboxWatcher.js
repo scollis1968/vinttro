@@ -1,6 +1,7 @@
 // vinttro-api/workers/gcsInboxWatcher.js
 const fs = require('fs');
 const path = require('path');
+require('dotenv').config({ path: path.resolve(__dirname, '../../.env') });
 const processor = require('../services/acturisStreamProcessor');
 
 const BASE_DIR = process.env.ACTURIS_MOUNT_PATH || '/data/acturis';

@@ -418,6 +418,14 @@ export default function ClientView({ clientId, initialClientId, initialOppId }) 
       ? `${clientData.client_name} (Private)`
       : clientData.client_name;
 
+  const crmBaseUrl = (
+    clientData.crm_base_url ||
+    window.vinttroSettings?.crmBaseUrl ||
+    ''
+  ).replace(/\/+$/, '');
+
+  const crmAccountId = clientData.suitecrm_id || clientData.account_id || clientData.client_id;
+  const crmAccountUrl = `${crmBaseUrl}/#/accounts/record/${encodeURIComponent(crmAccountId)}`;
   // 4. Normal Populated Client View
   return (
     <div className="vt-bg-white vt-rounded-b-lg vt-shadow-sm vt-border vt-border-slate-200 vt-overflow-hidden vt-my-4">
@@ -425,7 +433,22 @@ export default function ClientView({ clientId, initialClientId, initialOppId }) 
       <div className="vt-bg-slate-800 vt-text-white vt-px-6 vt-py-4 vt-flex vt-justify-between vt-items-center">
         <div>
           <h1 className="vt-text-xl vt-font-bold vt-m-0">{displayClientName}</h1>
-          <span className="vt-text-slate-300 vt-text-sm">Client Ref: {clientData.client_id}</span>
+          <span className="vt-text-slate-300 vt-text-sm">
+            Client Ref:{' '}
+            {crmAccountUrl ? (
+              <a
+                href={crmAccountUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                title="Open in SuiteCRM"
+                className="vt-text-slate-300 hover:vt-text-white vt-underline"
+              >
+                {clientData.client_id}
+              </a>
+            ) : (
+              clientData.client_id
+            )}
+          </span>
         </div>
         <button
           type="button"

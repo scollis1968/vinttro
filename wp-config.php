@@ -140,6 +140,7 @@ define('SUITECRM_CLIENT_SECRET',  'tSKGdv0bO9kUHMP6OFI8LjgqQlK6f8kH');
 
 define('VINTTRO_API_BASE', 'http://localhost:3005/api');
 define('VINTTRO_NODE_URL', 'http://localhost:3005');
+define('VINTTRO_CRM_BASE_URL', 'http://localhost:8084');
 
 if (!defined('VINTTRO_API_PUBLIC_URL')) {
     define('VINTTRO_API_PUBLIC_URL', getenv('VINTTRO_API_PUBLIC_URL') ?: 'http://127.0.0.1:3000');

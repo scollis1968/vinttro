@@ -68,7 +68,8 @@ function my_plugin_load_scripts() {
     $localized_settings = array(
         'root'             => esc_url_raw( rest_url() ),
         'nonce'            => wp_create_nonce( 'wp_rest' ),
-        'currentUserEmail' => wp_get_current_user()->user_email
+        'currentUserEmail' => wp_get_current_user()->user_email,
+        'crmBaseUrl'       => defined( 'VINTTRO_CRM_BASE_URL' ) ? VINTTRO_CRM_BASE_URL : '',
     );
 
     // ==========================================================
@@ -92,6 +93,7 @@ function my_plugin_load_scripts() {
             true
         );
         wp_localize_script( 'vinttro-leads-manager', 'vinttroSettings', $localized_settings );
+        
     }
 }
 add_action( 'wp_enqueue_scripts', 'my_plugin_load_scripts' );
